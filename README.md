@@ -4,20 +4,20 @@
 
 **A fast, visual terminal YouTube client with no API — built for the [Omarchy Linux](https://omarchy.org) ecosystem.**
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-89b4fa?style=for-the-badge)](https://github.com/sabb4th/omayt/releases)
+[![Version](https://img.shields.io/badge/version-v1.5.0-89b4fa?style=for-the-badge)](https://github.com/sabb4th/omayt/releases)
 [![Platform](https://img.shields.io/badge/platform-Omarchy%20%7C%20Arch%20Linux-a6e3a1?style=for-the-badge)](https://omarchy.org)
 [![Python](https://img.shields.io/badge/python-Zero%20pip%20deps-94e2d5?style=for-the-badge)](./omayt)
 [![Graphics](https://img.shields.io/badge/thumbnails-Sixel%20HD%20%C2%B7%20Kitty-f5c2e7?style=for-the-badge)](./omayt)
 [![Audio](https://img.shields.io/badge/audio-Cava%20FFT%2060%20FPS-fab387?style=for-the-badge)](./omayt)
 [![License](https://img.shields.io/badge/license-MIT-f9e2af?style=for-the-badge)](./LICENSE)
 
-[Highlights](#-what-makes-it-good) • [Screenshots](#-screenshots) • [What's new](#-whats-new-in-v140) • [Playback modes](#-4-playback-modes) • [Installation](#-dependencies--installation) • [CLI](#-how-to-use-cli) • [Shortcuts](#-shortcuts) • [Storage](#-local-storage)
+[Highlights](#-what-makes-it-good) • [Screenshots](#-screenshots) • [What's new](#-whats-new-in-v150) • [Playback modes](#-4-playback-modes) • [Installation](#-dependencies--installation) • [CLI](#-how-to-use-cli) • [Shortcuts](#-shortcuts) • [Storage](#-local-storage)
 
 <br />
 
-<img src="assets/preview.png" alt="omayt v1.4.0 — Main menu on Omarchy Linux with the Catppuccin theme" width="100%" />
+<img src="assets/preview.png" alt="omayt v1.5.0 — Main menu on Omarchy Linux with the Catppuccin theme" width="100%" />
 
-*Interactive main menu of `omayt v1.4.0` running in a floating window on Hyprland / Omarchy with the Catppuccin theme, synced automatically.*
+*Interactive main menu of `omayt v1.5.0` running in a floating window on Hyprland / Omarchy with the Catppuccin theme, synced automatically.*
 
 </div>
 
@@ -59,12 +59,12 @@ omayt --lang en            # force the interface language (en / pt / fr)
 
 > Screenshots were captured on `v1.3.0` with the interface in Portuguese; since `v1.4.0` the whole UI follows the selected language (English, Português or Français).
 
-## 🆕 What's new in v1.4.0
+## 🆕 What's new in v1.5.0
 
-- **Complete English interface:** every label, modal, preview, player banner and `--help` text now follows the selected language — including cached videos (`AO VIVO` → `LIVE`, `Sem título` → `Untitled`, localized view counts).
-- **Language everywhere:** Omarchy language detection, `--lang en|fr|pt`, `OMAYT_LANG`, and `[e]` / `[p]` / `[r]` / `[l]` in Settings. The language is also propagated to `fzf`, `mpv` and `yt-dlp` subprocesses.
-- **Channel search:** `name/` lists a channel's videos, `name/topic` searches inside it, with +30 pagination.
-- **Search filters:** `Alt+F` (or `--filter`) — Today, This week, This month, This year, Most viewed, Short, Medium, Long, Live.
+- **Full Downloads Library TUI (`[6]`, `Ctrl+B`, `omayt -b` / `--library`):** Interactive `fzf` browser with live search, HD cover art preview (aspect-preserving Sixel/Kitty for 16:9 videos & 1:1 album covers), tabs (`Alt+T`: All / Videos / Music), 5 sort modes (`Alt+S`), and **Play All** playlists (`Alt+P`, with `n`/`b` next/previous in Cava).
+- **Embedded metadata & cover art (`Alt+D`):** Download **MP4 (1080p H.264/VP9 with `covr`, tags & chapters)**, **MP3 (V0)** or **M4A (AAC)** with automatic **1:1 square-cropped album cover art** and native ID3/MP4 tags.
+- **Metadata repair & tag editor:** Fix or embed missing cover art and tags on existing downloads (`Alt+R`) and edit tags interactively (`Alt+E`) without re-encoding.
+- **Enriched local Cava playback:** Displays embedded title, artist/album, real duration and playlist queue progress (`[1/N]`).
 
 ---
 
@@ -111,7 +111,7 @@ Traditional terminal clients (`ytfzf` or plain `mpv`) often fail with `HTTP 403 
 - **Search filters (`Alt+F`):** Press `Alt+F` (or `Ctrl+O`) inside the TUI — or `Tab` / `Alt+F` in the search modal — to filter results by **Today**, **This week**, **This month**, **This year**, **Most viewed**, **Short (< 3 min)**, **Medium (3–20 min)**, **Long (> 20 min)** or **Live**.
 - **30-at-a-time pagination:** Every search loads 30 results and lets you expand **+30 results** on demand (`Alt+M`, `Ctrl+E` or by selecting the item at the end of the list), preserving order and cursor position.
 - **Direct link / URL (`[5]`):** Accepts full URLs (`youtube.com/watch`, `youtu.be`, `shorts`, `live`, `embed`) or 11-character IDs, with **clipboard auto-detection** through `wl-paste` and a choice of player (*MPV window*, *Sixel/Kitty terminal*, *Cava* or *Download*).
-- **Downloads & offline library (`Alt+D` / `[6]`):** Download videos as **MP4 (1080p H.264/VP9)** or audio only as **MP3** into `~/Videos/omayt/`, and play the local files straight from the menu.
+- **Downloads & offline library (`Alt+D` / `Ctrl+B` / `[6]`):** Download videos as **MP4 (1080p H.264/VP9)** or audio as **MP3/M4A** with embedded cover art, tags and chapters into `~/Videos/omayt/`, and browse, repair/edit metadata or play playlists from the Library TUI.
 - **Settings & diagnostics (`[7]`):** Checks every system dependency, shows swatches of the active Omarchy palette, displays HD cache/history statistics and lets you apply optimisations (`f`) or clear cache/searches (`c` / `h`) in one keystroke.
 - **Automatic `ytfzf` migration:** Imports your existing history from `~/.cache/ytfzf/watch_hist` on the first run if `omayt`'s history is still empty.
 
@@ -185,6 +185,10 @@ omayt -t
 omayt -H
 omayt --history
 
+# Open the Downloads Library directly (local videos & music)
+omayt -b
+omayt --library
+
 # Apply the global Anti-403, no-AV1 and VA-API optimisations to yt-dlp and mpv
 omayt --fix-ytdlp
 
@@ -238,8 +242,9 @@ OMAYT_LANG=pt omayt
 | **`Alt+B`** | Watch inside the terminal in **TrueColor blocks** (`--vo=tct`) |
 | **`Alt+A`** | Play **audio only** with the **60 FPS Cava spectrum visualiser** |
 | **`Alt+W`** | Force opening in the **MPV window** *(useful when in music mode)* |
-| **`Alt+D`** | Download the **video (MP4)** or the **audio (MP3)** into `~/Videos/omayt` |
+| **`Alt+D`** | Download **video (MP4)** or **audio (MP3/M4A)** with cover art & metadata into `~/Videos/omayt` |
 | **`Alt+L`** | Copy the video link to the clipboard (`wl-copy`) |
+| **`Ctrl+B`** | Open the **Downloads Library** (local videos & music) |
 | **`Ctrl+H`** | Open the **History** of watched videos |
 | **`Ctrl+F`** | Toggle a local filter on the current list |
 | **`Esc` / `Ctrl+C`** | Back to the main menu *(or quit)* |
@@ -262,10 +267,11 @@ OMAYT_LANG=pt omayt
 `omayt` does not download videos to disk when streaming; only metadata, history and cached thumbnails are stored locally:
 
 - **`~/.cache/omayt/thumbs_hd/`**: Cache of `.jpg` thumbnails and pre-encoded `.sixel` versions.
+- **`~/.cache/omayt/library_covers/`** & **`library_meta_cache.json`**: Extracted cover-art cache and probed metadata for local library files.
 - **`~/.cache/omayt/videos_db.json`**, **`last_list.json`**, **`state.json`**: Video metadata and the state of the last session/search.
 - **`~/.config/omayt/watch_history.json`**: Local history of watched videos (`Ctrl+H`).
 - **`~/.config/omayt/search_history.json`**: History of recent searches shown in the main menu.
-- **`~/Videos/omayt/`**: MP4/MP3 download folder (created only when downloading with `Alt+D`).
+- **`~/Videos/omayt/`**: MP4/MP3/M4A download folder (created only when downloading with `Alt+D`).
 
 You can manage and clear cache or history from the **`[7] Settings & diagnostics`** menu, or manually with:
 

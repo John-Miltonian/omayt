@@ -11,6 +11,7 @@ from __future__ import annotations
 import cmath
 import concurrent.futures
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -41,7 +42,7 @@ if os.path.exists(YTDLP_BIN) and YTDLP_BIN not in sys.path:
     sys.path.insert(0, YTDLP_BIN)
 
 APP_NAME = "omayt"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 SEARCH_PAGE_SIZE = 30
 
 def _resolve_writable_dir(preferred: Path, fallback_name: str) -> Path:
@@ -61,6 +62,9 @@ CACHE_DIR = _resolve_writable_dir(
     Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP_NAME, "cache"
 )
 THUMBS_DIR = CACHE_DIR / "thumbs_hd"
+LIBRARY_COVERS_DIR = CACHE_DIR / "library_covers"
+LIBRARY_META_CACHE_FILE = CACHE_DIR / "library_meta_cache.json"
+LIBRARY_INDEX_FILE = CACHE_DIR / "library_index.json"
 VIDEOS_DB_FILE = CACHE_DIR / "videos_db.json"
 LAST_LIST_FILE = CACHE_DIR / "last_list.json"
 STATE_FILE = CACHE_DIR / "state.json"
@@ -72,7 +76,10 @@ CONFIG_DIR = _resolve_writable_dir(
 )
 HISTORY_FILE = CONFIG_DIR / "watch_history.json"
 SEARCH_HIST_FILE = CONFIG_DIR / "search_history.json"
-DOWNLOAD_DIR = Path.home() / "Videos" / "omayt"
+DOWNLOAD_DIR = Path(os.environ.get("OMAYT_DOWNLOAD_DIR") or (Path.home() / "Videos" / "omayt")).expanduser()
+VIDEO_EXTS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v"})
+AUDIO_EXTS = frozenset({".mp3", ".m4a", ".opus", ".flac", ".ogg", ".wav"})
+MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
 
 # ============================================================================
 # 1. UI LANGUAGE (OMAYT_LANG > Settings > Omarchy > system locale > English)
@@ -405,6 +412,7 @@ def ensure_dirs() -> None:
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+        LIBRARY_COVERS_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
@@ -694,13 +702,96 @@ def compute_optimal_thumb_px_width(preview_cols: int, preview_lines: int) -> int
     return px_w
 
 
-def encode_image_to_sixel_stdout(img_path: Path, px_width: int = 640) -> bool:
-    px_w = max(320, min(px_width, 1280))
-    px_h = int(px_w * 9 / 16)
-    px_h = (px_h // 6) * 6
+def _image_dimensions(img_path: Path) -> tuple[int, int] | None:
+    """Fast JPEG/PNG dimension reader with ffprobe fallback."""
+    try:
+        with img_path.open("rb") as f:
+            head = f.read(32)
+            # PNG signature
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                w, h = struct.unpack(">II", head[16:24])
+                if w > 0 and h > 0:
+                    return (w, h)
+            # JPEG SOF parser
+            if len(head) >= 2 and head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    b = f.read(1)
+                    while b == b"\xff":
+                        b = f.read(1)
+                    if not b:
+                        break
+                    marker = b[0]
+                    if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                        continue
+                    seg_len_b = f.read(2)
+                    if len(seg_len_b) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_b)[0]
+                    if seg_len < 2:
+                        break
+                    if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            if w > 0 and h > 0:
+                                return (w, h)
+                        break
+                    f.seek(seg_len - 2, os.SEEK_CUR)
+    except OSError:
+        pass
+
+    if shutil.which("ffprobe"):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "json", str(img_path),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3.0,
+            )
+            data = json.loads(proc.stdout or "{}")
+            for st in data.get("streams") or []:
+                w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+                if w > 0 and h > 0:
+                    return (w, h)
+        except Exception:
+            pass
+    return None
+
+
+def encode_image_to_sixel_stdout(
+    img_path: Path,
+    px_width: int = 640,
+    preserve_aspect: bool = False,
+    max_px_height: int | None = None,
+) -> bool:
+    if preserve_aspect:
+        dims = _image_dimensions(img_path)
+        max_w = max(120, min(px_width, 1280))
+        max_h = max(120, min(max_px_height or px_width, 1280))
+        if dims and dims[0] > 0 and dims[1] > 0:
+            src_w, src_h = dims
+            scale = min(max_w / src_w, max_h / src_h)
+            px_w = max(120, int(round(src_w * scale)))
+            px_h = max(6, (int(round(src_h * scale)) // 6) * 6)
+        else:
+            px_w = max_w
+            px_h = max(6, (int(px_w * 9 / 16) // 6) * 6)
+        sixel_cache = THUMBS_DIR / f"{img_path.stem}_{px_w}x{px_h}_fit.sixel"
+        vf_chain = f"scale={px_w}:{px_h}:flags=lanczos,unsharp=3:3:0.65:3:3:0.0"
+    else:
+        px_w = max(320, min(px_width, 1280))
+        px_h = int(px_w * 9 / 16)
+        px_h = (px_h // 6) * 6
+        sixel_cache = THUMBS_DIR / f"{img_path.stem}_{px_w}x{px_h}.sixel"
+        vf_chain = (
+            f"crop=iw:iw*9/16,"
+            f"scale={px_w}:{px_h}:flags=lanczos,"
+            f"unsharp=3:3:0.65:3:3:0.0"
+        )
 
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
-    sixel_cache = THUMBS_DIR / f"{img_path.stem}_{px_w}x{px_h}.sixel"
     if sixel_cache.is_file() and sixel_cache.stat().st_size > 500:
         try:
             sys.stdout.flush()
@@ -715,11 +806,6 @@ def encode_image_to_sixel_stdout(img_path: Path, px_width: int = 640) -> bool:
         try:
             import ctypes
 
-            vf_chain = (
-                f"crop=iw:iw*9/16,"
-                f"scale={px_w}:{px_h}:flags=lanczos,"
-                f"unsharp=3:3:0.65:3:3:0.0"
-            )
             raw_rgb = subprocess.check_output(
                 [
                     "ffmpeg",
@@ -773,13 +859,20 @@ def encode_image_to_sixel_stdout(img_path: Path, px_width: int = 640) -> bool:
     return False
 
 
-def render_thumbnail_to_stdout(img_path: Path, preview_cols: int, preview_lines: int) -> None:
+def render_thumbnail_to_stdout(
+    img_path: Path,
+    preview_cols: int,
+    preview_lines: int,
+    preserve_aspect: bool = False,
+) -> None:
     if not img_path.is_file():
         return
 
     cols = max(30, min(preview_cols - 2, 110))
-    img_rows = max(12, min(preview_lines - 11, 28))
+    img_rows = max(10, min(preview_lines - 11, 28))
     px_width = compute_optimal_thumb_px_width(preview_cols, preview_lines)
+    _cw, cell_h = _get_terminal_cell_pixel_size()
+    max_px_h = int(max(120, img_rows * cell_h))
 
     is_kitty_or_ghostty = bool(
         os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR")
@@ -812,7 +905,12 @@ def render_thumbnail_to_stdout(img_path: Path, preview_cols: int, preview_lines:
             sys.stdout.buffer.flush()
             return
 
-    if encode_image_to_sixel_stdout(img_path, px_width):
+    if encode_image_to_sixel_stdout(
+        img_path,
+        px_width,
+        preserve_aspect=preserve_aspect,
+        max_px_height=max_px_h,
+    ):
         sys.stdout.write("\n")
         sys.stdout.flush()
         return
@@ -1798,7 +1896,7 @@ def render_preview_pane(item_id: str, current_query: str = "") -> None:
         print(f"   {c_yel}Alt+I{rst}    {tr('Watch video', 'Regarder la vidéo', 'Assistir ao vídeo')} {c_grn}{tr('INSIDE the terminal', 'DANS le terminal', 'DENTRO do terminal')}{rst} ({tr('Sixel/Kitty pixels!', 'pixels Sixel/Kitty !', 'pixels Sixel/Kitty!')})")
         print(f"   {c_yel}Alt+B{rst}    {tr('Watch video in terminal in', 'Regarder la vidéo dans le terminal en mode', 'Assistir ao vídeo no terminal em modo')} {c_cyn}{tr('TrueColor Blocks', 'blocs TrueColor', 'blocos TrueColor')}{rst}{tr(' mode (tct)', ' (tct)', ' (tct)')}")
         print(f"   {c_yel}Alt+A{rst}    {tr('Listen to', 'Écouter la', 'Ouvir')} {c_mag}{tr('Music with CAVA Visualizer', 'musique avec le visualiseur CAVA', 'música com o visualizador CAVA')}{rst} {tr('in the terminal!', 'dans le terminal !', 'no terminal!')}")
-        print(f"   {c_yel}Alt+D{rst}    {tr('Download video (MP4) or audio (MP3) to', 'Télécharger la vidéo (MP4) ou l’audio (MP3) vers', 'Baixar o vídeo (MP4) ou o áudio (MP3) em')} {c_txt}~/Videos/omayt{rst}")
+        print(f"   {c_yel}Alt+D{rst}    {tr('Download video (MP4) or audio (MP3/M4A) to', 'Télécharger la vidéo (MP4) ou l’audio (MP3/M4A) vers', 'Baixar o vídeo (MP4) ou o áudio (MP3/M4A) em')} {c_txt}~/Videos/omayt{rst}")
         print(f"   {c_yel}Alt+L{rst}    {tr('Copy the video link', 'Copier le lien de la vidéo', 'Copiar o link do vídeo')} ({c_txt}wl-copy{rst})")
         print(f"   {c_yel}Ctrl+S{rst}   {tr('Search YouTube for the text in the bar', 'Rechercher sur YouTube le texte de la barre', 'Buscar no YouTube o texto da barra')}")
         saved_txt = tr(
@@ -1807,6 +1905,7 @@ def render_preview_pane(item_id: str, current_query: str = "") -> None:
             "salvo" if len(watch_hist) == 1 else "salvos",
         )
         print(f"   {c_yel}Ctrl+H{rst}   {tr('Open watched video history', 'Ouvrir l’historique des vidéos vues', 'Abrir o histórico de vídeos assistidos')} ({len(watch_hist)} {saved_txt})")
+        print(f"   {c_yel}Ctrl+B{rst}   {tr('Open Downloads Library (local videos & music)', 'Ouvrir la bibliothèque de téléchargements', 'Abrir a biblioteca de downloads (vídeos e músicas)')}")
         print(f"   {c_yel}Ctrl+F{rst}   {tr('Toggle local list filter', 'Activer/désactiver le filtre local', 'Ativar/desativar o filtro local')}")
         print(f"   {c_yel}Esc{rst}      {tr('Back to Menu / Quit', 'Retour au menu / Quitter', 'Voltar ao menu / Sair')}")
 
@@ -1926,9 +2025,11 @@ class CavaVisualizerPlayer:
     STYLES_FR = ("Barres classiques Cava", "Miroir stéréo (Monstercat)", "Centré symétrique")
     STYLES_PT = ("Barras clássicas Cava", "Espelho estéreo (Monstercat)", "Centralizado simétrico")
 
-    def __init__(self, video: dict[str, Any], mpv_cmd: list[str]) -> None:
+    def __init__(self, video: dict[str, Any], mpv_cmd: list[str], playlist_info: str = "") -> None:
         self.video = video
         self.mpv_cmd = list(mpv_cmd)
+        self.playlist_info = playlist_info
+        self.exit_reason = "eof"
         self.ipc_path = f"/tmp/omayt-mpv-{os.getpid()}.sock"
         self.mpv_cmd.extend([
             f"--input-ipc-server={self.ipc_path}",
@@ -2200,6 +2301,7 @@ class CavaVisualizerPlayer:
         try:
             while self.running:
                 if self.mpv_proc.poll() is not None:
+                    self.exit_reason = "eof"
                     break
 
                 # Read keys without blocking (~30-45 FPS)
@@ -2289,6 +2391,13 @@ class CavaVisualizerPlayer:
 
     def _handle_key(self, key_bytes: bytes) -> bool:
         if key_bytes in (b"q", b"Q", b"\x03", b"\x1b"):
+            self.exit_reason = "quit"
+            return False
+        if self.playlist_info and key_bytes in (b"n", b"N", b">"):
+            self.exit_reason = "next"
+            return False
+        if self.playlist_info and key_bytes in (b"b", b"B", b"<"):
+            self.exit_reason = "prev"
             return False
         if key_bytes in (b" ", b"p", b"P"):
             self._send_mpv_cmd(["cycle", "pause"])
@@ -2373,8 +2482,9 @@ class CavaVisualizerPlayer:
         out: list[str] = ["\033[?2026h\033[H"]
 
         music_title = tr("Music Mode & Cava Visualizer", "Mode musique & visualiseur Cava", 'Modo música & visualizador Cava')
-        border_head = f"  {c_acc}╭─ 󰎆 omayt • {music_title} [{tr('Theme', 'Thème', 'Tema')}: {THEME.name}] "
-        border_dashes = max(1, inner_w - visible_len(border_head))
+        pl_tag = f" {c_yel}{self.playlist_info}{rst}" if self.playlist_info else ""
+        border_head = f"  {c_acc}╭─ 󰎆 omayt • {music_title} [{tr('Theme', 'Thème', 'Tema')}: {THEME.name}]{pl_tag} "
+        border_dashes = max(1, inner_w - visible_len(border_head) + 2)
         top_border = f"{border_head}{c_acc}{'─' * border_dashes}╮{rst}\033[K"
         out.append(top_border)
         out.append(f"  {c_acc}│{rst} {c_fg}{title:<{inner_w}}{rst} {c_acc}│{rst}\033[K")
@@ -2473,12 +2583,18 @@ class CavaVisualizerPlayer:
                 out.append(f"{left_pad}{gap_str.join(cells)}{rst}\033[K")
 
         out.append("\033[K")
+        pl_hint = (
+            f"  {c_cyn}[n/b]{rst} {tr('Next/Prev', 'Suiv./Préc.', 'Próx./Ant.')}"
+            if self.playlist_info
+            else ""
+        )
         footer = (
             f"  {c_yel}{tr('[Space]', '[Espace]', '[Espaço]')}{rst} {tr('Play/Pause', 'Lecture/Pause', 'Reproduzir/Pausar')}  "
             f"{c_yel}[←/→]{rst} {tr('Seek ±5s', 'Avancer/Reculer ±5s', 'Avançar/voltar ±5s')}  "
             f"{c_yel}[↑/↓]{rst} {tr('Volume', 'Volume', 'Volume')}  "
             f"{c_yel}[m]{rst} {tr('Mute', 'Muet', 'Mudo')}  "
-            f"{c_mag}[v]{rst} {tr('Switch Cava Style', 'Changer de style Cava', 'Trocar o estilo do Cava')}  "
+            f"{c_mag}[v]{rst} {tr('Switch Cava Style', 'Changer de style Cava', 'Trocar o estilo do Cava')}"
+            f"{pl_hint}  "
             f"{c_red}{tr('[q/Esc]', '[q/Échap]', '[q/Esc]')}{rst} {tr('Back to TUI', 'Retour à la TUI', 'Voltar à TUI')}\033[K"
         )
         out.append(footer)
@@ -2621,53 +2737,148 @@ def play_video(video_id: str, mode: str = "window") -> None:
 def download_video(video_id: str) -> None:
     ensure_dirs()
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    is_url = video_id.startswith(("http://", "https://"))
+    vid_id = extract_youtube_id(video_id) or ("" if is_url else video_id)
     video = get_video_info(video_id)
-    url = video.get("url") or f"https://www.youtube.com/watch?v={video_id}"
-    title = localize_video_title(video.get("title"), video_id) if video.get("title") else video_id
+    url = video_id if is_url else (video.get("url") or f"https://www.youtube.com/watch?v={vid_id}")
+    title = localize_video_title(video.get("title"), vid_id or video_id) if video.get("title") else (vid_id or url)
 
     c_acc = THEME.ansi_fg("accent", bold=True)
     c_grn = THEME.ansi_fg("green", bold=True)
     c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_red = THEME.ansi_fg("red", bold=True)
+    c_cyn = THEME.ansi_fg("cyan", bold=True)
+    c_mut = THEME.ansi_fg("muted")
     rst = THEME.reset
 
     os.system("clear")
     print(f"\n  {c_acc}󰇚 {tr('Download', 'Téléchargement', 'Baixar')} • omayt{rst}")
-    print(f"  {c_yel}{tr('Video:', 'Vidéo :', 'Vídeo:')}{rst} {title}")
+    print(f"  {c_yel}{tr('Media:', 'Média :', 'Mídia:')}{rst} {title}")
     print(f"  {c_yel}{tr('Folder:', 'Dossier :', 'Pasta:')}{rst} {DOWNLOAD_DIR}\n")
-    print(
-        f"  {tr('Choose the format:', 'Choisissez le format :', 'Escolha o formato:')} "
-        f"{c_grn}[1] {tr('MP4 Video (VP9/H.264)', 'Vidéo MP4 (VP9/H.264)', 'Vídeo MP4 (VP9/H.264)')}{rst}  |  "
-        f"{c_acc}[2] {tr('Audio Only MP3', 'Audio seul MP3', 'Somente áudio MP3')}{rst}  |  "
-        f"[q] {tr('Cancel', 'Annuler', 'Cancelar')}"
-    )
+    print(f"  {tr('Choose the format:', 'Choisissez le format :', 'Escolha o formato:')}")
+    print(f"    {c_grn}[1]{rst} {tr('MP4 Video (1080p H.264/VP9 • cover art + metadata + chapters)', 'Vidéo MP4 (1080p H.264/VP9 • jaquette + métadonnées + chapitres)', 'Vídeo MP4 (1080p H.264/VP9 • capa + metadados + capítulos)')}")
+    print(f"    {c_acc}[2]{rst} {tr('Audio Only MP3 (V0/320k • square cover art + ID3 tags)', 'Audio seul MP3 (V0/320k • jaquette carrée + tags ID3)', 'Somente áudio MP3 (V0/320k • capa quadrada + tags ID3)')}")
+    print(f"    {c_cyn}[3]{rst} {tr('Audio Only M4A (AAC • square cover art + native MP4 tags)', 'Audio seul M4A (AAC • jaquette carrée + tags MP4 natifs)', 'Somente áudio M4A (AAC • capa quadrada + tags MP4 nativas)')}")
+    print(f"    {c_mut}[q]{rst} {tr('Cancel', 'Annuler', 'Cancelar')}\n")
     try:
         choice = input("  > ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return
 
-    if choice == "q":
-        return
+    if choice in ("q", "esc", ""):
+        if choice in ("q", "esc"):
+            return
+        choice = "1"
+    if choice not in ("1", "2", "3"):
+        choice = "1"
+
+    is_audio = choice in ("2", "3")
+    rec_fd, rec_name = tempfile.mkstemp(prefix="omayt_dl_", suffix=".txt")
+    os.close(rec_fd)
+    rec_path = Path(rec_name)
 
     cmd = [
         YTDLP_BIN,
         "--extractor-args",
         EXTRACTOR_ARGS_CLI,
-        "-S",
-        "vcodec:h264,vp9",
         "-P",
         str(DOWNLOAD_DIR),
         "-o",
         "%(title)s [%(id)s].%(ext)s",
+        "--embed-metadata",
+        "--embed-chapters",
+        "--embed-thumbnail",
+        "--convert-thumbnails", "jpg",
+        "--parse-metadata", "%(artist,channel,uploader)s:%(meta_artist)s",
+        "--parse-metadata", "%(track,title)s:%(meta_title)s",
+        "--parse-metadata", "%(webpage_url)s:%(meta_purl)s",
+        "--print-to-file", "after_move:filepath", str(rec_path),
     ]
     if choice == "2":
-        cmd.extend(["-x", "--audio-format", "mp3"])
+        cmd.extend([
+            "-x", "--audio-format", "mp3", "--audio-quality", "0",
+            "--parse-metadata", "%(album,channel,uploader)s:%(meta_album)s",
+            "--parse-metadata", "%(album_artist,artist,channel,uploader)s:%(meta_album_artist)s",
+        ])
+    elif choice == "3":
+        cmd.extend([
+            "-x", "--audio-format", "m4a", "--audio-quality", "0",
+            "--parse-metadata", "%(album,channel,uploader)s:%(meta_album)s",
+            "--parse-metadata", "%(album_artist,artist,channel,uploader)s:%(meta_album_artist)s",
+        ])
     else:
-        cmd.extend(["-f", "bestvideo[height<=?1080][vcodec!^=av01]+bestaudio/best[vcodec!^=av01]/best", "--merge-output-format", "mp4"])
+        cmd.extend([
+            "-S", "vcodec:h264,vp9,acodec:aac,m4a",
+            "-f", "bestvideo[height<=?1080][vcodec!^=av01]+bestaudio[acodec!^=opus]/bestvideo[height<=?1080][vcodec!^=av01]+bestaudio/best[vcodec!^=av01]/best",
+            "--merge-output-format", "mp4",
+        ])
 
     cmd.append(url)
-    print()
-    subprocess.run(cmd, env=_subproc_env())
-    input(f"\n  {c_grn}✓ {tr('Done! Press Enter to return to omayt...', 'Terminé ! Appuyez sur Entrée pour revenir à omayt...', 'Pronto! Pressione Enter para voltar ao omayt...')}{rst}")
+    print(f"\n  {c_mut}{tr('Downloading media, cover art, tags and chapters...', 'Téléchargement du média, de la jaquette, des tags et des chapitres...', 'Baixando mídia, capa, tags e capítulos...')}{rst}\n")
+    proc = subprocess.run(cmd, env=_subproc_env())
+
+    downloaded_paths: list[Path] = []
+    try:
+        if rec_path.is_file():
+            for line in rec_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                p = Path(line.strip())
+                if p.is_file():
+                    downloaded_paths.append(p)
+    except OSError:
+        pass
+    finally:
+        try:
+            rec_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if not downloaded_paths and vid_id:
+        for cand in _list_downloaded_files():
+            if f"[{vid_id}]" in cand.name and (time.time() - cand.stat().st_mtime) < 120:
+                downloaded_paths.append(cand)
+                break
+
+    if proc.returncode != 0 and not downloaded_paths:
+        print(f"\n  {c_red}✗ {tr('Download failed (check connection or link).', 'Échec du téléchargement (vérifiez la connexion ou le lien).', 'Falha no download (verifique a conexão ou o link).')}{rst}")
+        try:
+            input(f"\n  {c_mut}{tr('Press Enter to return...', 'Appuyez sur Entrée pour revenir...', 'Pressione Enter para voltar...')}{rst}")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return
+
+    print(f"\n  {c_acc}󰓹 {tr('Finalizing cover art and embedded metadata...', 'Finalisation de la jaquette et des métadonnées...', 'Finalizando capa e metadados embutidos...')}{rst}")
+    final_metas: list[tuple[Path, dict[str, Any]]] = []
+    for dp in downloaded_paths:
+        fm = _finalize_downloaded_media(dp, is_audio=is_audio, fallback_info=video)
+        final_metas.append((dp, fm))
+
+    for dp, fm in final_metas:
+        cov_dim = f" ({fm['cover_w']}×{fm['cover_h']})" if fm.get("cover_w") and fm.get("cover_h") else ""
+        cov_lbl = f"{c_grn}✓{cov_dim}{rst}" if fm.get("has_cover") else f"{c_red}✗{rst}"
+        tag_lbl = f"{c_grn}✓{rst}" if fm.get("has_tags") else f"{c_red}✗{rst}"
+        dur_lbl = format_duration(int(fm["duration"])) if fm.get("duration") else "--:--"
+        print(f"\n  {c_grn}✓ {tr('Saved to library:', 'Enregistré dans la bibliothèque :', 'Salvo na biblioteca:')}{rst} {dp.name}")
+        print(f"    {c_mut}{tr('Title:', 'Titre :', 'Título:')}{rst} {fm.get('title') or dp.stem}")
+        if fm.get("artist"):
+            print(f"    {c_mut}{tr('Artist/Channel:', 'Artiste/Chaîne :', 'Artista/Canal:')}{rst} {fm['artist']}")
+        if fm.get("album"):
+            print(f"    {c_mut}{tr('Album:', 'Album :', 'Álbum:')}{rst} {fm['album']}")
+        print(
+            f"    {c_mut}{tr('Duration:', 'Durée :', 'Duração:')}{rst} {dur_lbl}  •  "
+            f"{c_mut}{tr('Size:', 'Taille :', 'Tamanho:')}{rst} {_format_bytes(int(fm.get('size') or dp.stat().st_size))}  •  "
+            f"{c_mut}{tr('Cover:', 'Jaquette :', 'Capa:')}{rst} {cov_lbl}  •  "
+            f"{c_mut}Tags:{rst} {tag_lbl}"
+        )
+
+    try:
+        ans = input(
+            f"\n  {c_yel}[l]{rst} {tr('Open Library', 'Ouvrir la bibliothèque', 'Abrir biblioteca')}  •  "
+            f"{c_grn}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {tr('Return', 'Retour', 'Voltar')} > "
+        ).strip().lower()
+        if ans == "l":
+            run_library_tui(from_menu=True)
+    except (EOFError, KeyboardInterrupt):
+        pass
 
 
 def copy_link(video_id: str) -> None:
@@ -2678,7 +2889,6 @@ def copy_link(video_id: str) -> None:
     if shutil.which("notify-send"):
         subprocess.run(
             ["notify-send", "omayt", f"{tr('Link copied:', 'Lien copié :', 'Link copiado:')}\n{url}"],
-
             stderr=subprocess.DEVNULL,
         )
 
@@ -2703,8 +2913,13 @@ def extract_youtube_id(text: str) -> str | None:
 
 
 def play_direct_target(
-    target: str, title: str, mode: str = "window", is_local: bool = False
-) -> None:
+    target: str,
+    title: str,
+    mode: str = "window",
+    is_local: bool = False,
+    meta: dict[str, Any] | None = None,
+    playlist_info: str = "",
+) -> str:
     """Plays a direct URL or a local file using MPV (VA-API / Sixel / Kitty / Cava)."""
     ensure_dirs()
     c_acc = THEME.ansi_fg("accent", bold=True)
@@ -2713,7 +2928,12 @@ def play_direct_target(
     c_mut = THEME.ansi_fg("muted")
     rst = THEME.reset
 
-    base_cmd = ["mpv", f"--force-media-title={title}"]
+    local_meta = meta
+    if is_local and local_meta is None:
+        local_meta = _probe_media_meta(Path(target))
+    eff_title = (local_meta.get("title") if local_meta else "") or title
+
+    base_cmd = ["mpv", f"--force-media-title={eff_title}"]
     if not is_local:
         wrapper = ensure_ytdl_wrapper()
         base_cmd.extend([
@@ -2727,19 +2947,33 @@ def play_direct_target(
         if not is_local:
             audio_cmd.append("--ytdl-format=bestaudio/best")
         audio_cmd.append(target)
-        pseudo_video = {
-            "id": extract_youtube_id(target) or "local",
-            "title": title,
-            "channel": tr("Local File • ~/Videos/omayt", "Fichier local • ~/Videos/omayt", 'Arquivo local • ~/Videos/omayt')
-            if is_local
-            else tr("YouTube • Direct Link", "YouTube • Lien direct", 'YouTube • Link direto'),
-
-            "duration": "--:--",
-            "url": target,
-        }
-        cava_player = CavaVisualizerPlayer(pseudo_video, audio_cmd)
+        if is_local and local_meta:
+            artist = str(local_meta.get("artist") or "").strip()
+            album = str(local_meta.get("album") or "").strip()
+            ch_parts = [p for p in (artist, album) if p and p != artist]
+            channel_disp = f"{artist} • {ch_parts[0]}" if artist and ch_parts else (artist or tr("Local File • ~/Videos/omayt", "Fichier local • ~/Videos/omayt", "Arquivo local • ~/Videos/omayt"))
+            dur_val = float(local_meta.get("duration") or 0.0)
+            pseudo_video = {
+                "id": local_meta.get("video_id") or extract_youtube_id_from_path(Path(target)) or "local",
+                "title": eff_title,
+                "channel": channel_disp,
+                "duration": format_duration(int(dur_val)) if dur_val > 0 else "--:--",
+                "duration_raw": int(dur_val) if dur_val > 0 else None,
+                "url": local_meta.get("url") or target,
+            }
+        else:
+            pseudo_video = {
+                "id": extract_youtube_id(target) or "local",
+                "title": eff_title,
+                "channel": tr("Local File • ~/Videos/omayt", "Fichier local • ~/Videos/omayt", "Arquivo local • ~/Videos/omayt")
+                if is_local
+                else tr("YouTube • Direct Link", "YouTube • Lien direct", "YouTube • Link direto"),
+                "duration": "--:--",
+                "url": target,
+            }
+        cava_player = CavaVisualizerPlayer(pseudo_video, audio_cmd, playlist_info=playlist_info)
         cava_player.run()
-        return
+        return cava_player.exit_reason
 
     no_av1_1080 = "bestvideo[height<=?1080][vcodec!^=av01]+bestaudio/best[vcodec!^=av01]/best"
     no_av1_720 = "bestvideo[height<=?720][vcodec!^=av01]+bestaudio/best[height<=?720][vcodec!^=av01]/best[vcodec!^=av01]/best"
@@ -2782,18 +3016,64 @@ def play_direct_target(
             "Fenêtre MPV (Wayland • accélération matérielle VA-API)", 'Janela MPV (Wayland • aceleração de hardware VA-API)',
         )
 
-
     base_cmd.append(target)
 
     os.system("clear")
     print(f"\n  {c_acc}󰗃 omayt{rst} • {c_grn}{mode_label}{rst}")
-    print(f"  {c_yel}▶{rst} {title}")
+    print(f"  {c_yel}▶{rst} {eff_title}")
     if is_local:
         print(f"  {c_mut}󰇚 {tr('Local playback • GPU Decode: VA-API', 'Lecture locale • décodage GPU : VA-API', 'Reprodução local • decodificação GPU: VA-API')}{rst}\n")
     else:
         print(f"  {c_mut}󰒃 {tr('GPU Decode: VA-API | Anti-AdBlock: default,-tv_samsung', 'Décodage GPU : VA-API | Anti-AdBlock : default,-tv_samsung', 'Decodificação GPU: VA-API | Anti-AdBlock: default,-tv_samsung')}{rst}\n")
 
     subprocess.run(base_cmd, env=_subproc_env())
+    return "done"
+
+
+def _play_local_playlist(
+    entries: list[dict[str, Any]],
+    start_idx: int = 0,
+    audio_only: bool = False,
+) -> None:
+    """Plays a queue of local library files (Cava queue for audio, MPV playlist for video)."""
+    if not entries:
+        return
+    all_audio = audio_only or all(e.get("media_type") == "audio" for e in entries)
+    if all_audio:
+        idx = max(0, min(start_idx, len(entries) - 1))
+        total = len(entries)
+        while 0 <= idx < total:
+            cur = entries[idx]
+            reason = play_direct_target(
+                str(cur["path"]),
+                str(cur["title"]),
+                mode="audio",
+                is_local=True,
+                meta=cur,
+                playlist_info=f"[{idx + 1}/{total}]",
+            )
+            if reason == "quit":
+                break
+            if reason == "prev":
+                idx = (idx - 1) % total
+            else:
+                idx += 1
+        return
+
+    c_acc = THEME.ansi_fg("accent", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+    os.system("clear")
+    print(f"\n  {c_acc}󰗃 omayt{rst} • {c_grn}{tr('Library Playlist (MPV • VA-API)', 'Liste de lecture (MPV • VA-API)', 'Playlist da Biblioteca (MPV • VA-API)')}{rst}")
+    print(f"  {c_mut}💡 {tr('Use < and > inside mpv to switch tracks, q to return to the library.', 'Utilisez < et > dans mpv pour changer de piste, q pour revenir à la bibliothèque.', 'Use < e > no mpv para trocar de faixa, q para voltar à biblioteca.')}{rst}\n")
+    cmd = [
+        "mpv",
+        "--hwdec=vaapi,vaapi-copy",
+        f"--playlist-start={max(0, min(start_idx, len(entries) - 1))}",
+        *[str(e["path"]) for e in entries],
+    ]
+    subprocess.run(cmd, env=_subproc_env())
 
 
 # ============================================================================
@@ -2860,33 +3140,1284 @@ def _format_bytes(size_bytes: int) -> str:
 
 
 def _get_cache_stats() -> tuple[int, int]:
-    if not THUMBS_DIR.is_dir():
-        return (0, 0)
     count = 0
     total = 0
-    try:
-        for entry in THUMBS_DIR.iterdir():
-            if entry.is_file():
-                count += 1
-                total += entry.stat().st_size
-    except OSError:
-        pass
+    for d in (THUMBS_DIR, LIBRARY_COVERS_DIR):
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if entry.is_file():
+                    count += 1
+                    total += entry.stat().st_size
+        except OSError:
+            pass
     return (count, total)
+
+
+def _is_hidden_or_temp_media(path: Path) -> bool:
+    name = path.name
+    if name.startswith("."):
+        return True
+    low = name.lower()
+    return low.endswith((".part", ".ytdl", ".tmp")) or ".omayt_tmp" in low
 
 
 def _list_downloaded_files() -> list[Path]:
     if not DOWNLOAD_DIR.is_dir():
         return []
-    exts = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".opus", ".flac", ".ogg", ".wav"}
+    files: list[Path] = []
     try:
-        files = [
-            p for p in DOWNLOAD_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in exts
-        ]
+        for entry in DOWNLOAD_DIR.iterdir():
+            if entry.name.startswith("."):
+                continue
+            if entry.is_file():
+                if not _is_hidden_or_temp_media(entry) and entry.suffix.lower() in MEDIA_EXTS:
+                    files.append(entry)
+            elif entry.is_dir():
+                try:
+                    for sub in entry.iterdir():
+                        if sub.is_file() and not _is_hidden_or_temp_media(sub) and sub.suffix.lower() in MEDIA_EXTS:
+                            files.append(sub)
+                except OSError:
+                    pass
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files
     except OSError:
         return []
+
+
+def extract_youtube_id_from_path(path: Path) -> str | None:
+    """Extracts the 11-char YouTube ID from a filename like 'Title [dQw4w9WgXcQ].mp4'."""
+    m = re.search(r"\[([a-zA-Z0-9_-]{11})\]", path.stem)
+    if m:
+        return m.group(1)
+    return extract_youtube_id(path.stem)
+
+
+def _clean_stem_title(path: Path) -> str:
+    cleaned = re.sub(r"\s*\[[a-zA-Z0-9_-]{11}\]\s*$", "", path.stem).strip()
+    return cleaned or path.stem
+
+
+_MEDIA_META_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _load_library_meta_disk_cache() -> dict[str, Any]:
+    data = load_json_file(LIBRARY_META_CACHE_FILE, {})
+    if isinstance(data, dict) and data.get("v") == 2 and isinstance(data.get("entries"), dict):
+        return data["entries"]
+    return {}
+
+
+def _save_library_meta_disk_cache(entries: dict[str, Any]) -> None:
+    if len(entries) > 2000:
+        for k in list(entries.keys())[:-2000]:
+            entries.pop(k, None)
+    save_json_file(LIBRARY_META_CACHE_FILE, {"v": 2, "entries": entries})
+
+
+def _invalidate_media_meta_cache(path: Path) -> None:
+    p_str = str(path)
+    for k in [k for k in _MEDIA_META_CACHE if k[0] == p_str]:
+        _MEDIA_META_CACHE.pop(k, None)
+    disk = _load_library_meta_disk_cache()
+    if p_str in disk:
+        disk.pop(p_str, None)
+        _save_library_meta_disk_cache(disk)
+    if LIBRARY_COVERS_DIR.is_dir():
+        prefix = hashlib.sha1(f"{p_str}:".encode("utf-8")).hexdigest()[:8]
+        # Clear any cover matching this path hash key on exact match if needed (new mtime changes hash anyway)
+        _ = prefix
+
+
+def _probe_media_meta_raw(path: Path, st: os.stat_result) -> dict[str, Any]:
+    """Probes one media file via ffprobe without touching shared disk cache."""
+    vid_from_name = extract_youtube_id_from_path(path) or ""
+    meta: dict[str, Any] = {
+        "title": _clean_stem_title(path),
+        "raw_title": "",
+        "artist": "",
+        "album": "",
+        "date": "",
+        "description": "",
+        "url": f"https://www.youtube.com/watch?v={vid_from_name}" if vid_from_name else "",
+        "video_id": vid_from_name,
+        "duration": 0.0,
+        "bit_rate": 0,
+        "chapters_count": 0,
+        "media_type": "audio" if path.suffix.lower() in AUDIO_EXTS else "video",
+        "video_codec": "",
+        "audio_codec": "",
+        "resolution": "",
+        "has_cover": False,
+        "cover_stream_index": None,
+        "cover_attachment_index": None,
+        "cover_w": 0,
+        "cover_h": 0,
+        "has_tags": False,
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "mtime_ns": st.st_mtime_ns,
+    }
+    if not shutil.which("ffprobe"):
+        return meta
+
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", "-show_chapters", str(path),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=6.0,
+        )
+        data = json.loads(proc.stdout or "{}")
+        fmt = data.get("format") or {}
+        tags: dict[str, str] = {}
+        streams = data.get("streams") or []
+        for s in streams:
+            for k, v in (s.get("tags") or {}).items():
+                kl = str(k).lower()
+                if kl not in tags and str(v).strip():
+                    tags[kl] = str(v).strip()
+        for k, v in (fmt.get("tags") or {}).items():
+            kl = str(k).lower()
+            if str(v).strip():
+                tags[kl] = str(v).strip()
+
+        raw_title = tags.get("title", "").strip()
+        artist = (
+            tags.get("artist")
+            or tags.get("album_artist")
+            or tags.get("author")
+            or tags.get("composer")
+            or ""
+        ).strip()
+        album = tags.get("album", "").strip()
+        date_val = (tags.get("date") or tags.get("year") or tags.get("creation_time") or "").strip()
+        desc = (tags.get("description") or tags.get("synopsis") or "").strip()
+        url_tag = ""
+        for cand_k in ("purl", "comment", "url"):
+            cand_v = tags.get(cand_k, "").strip()
+            if cand_v.startswith(("http://", "https://")):
+                url_tag = cand_v
+                break
+        if not vid_from_name and url_tag:
+            vid_from_name = extract_youtube_id(url_tag) or ""
+
+        meta["raw_title"] = raw_title
+        if raw_title:
+            meta["title"] = raw_title
+        meta["artist"] = artist
+        meta["album"] = album
+        meta["date"] = date_val
+        meta["description"] = desc
+        if url_tag:
+            meta["url"] = url_tag
+        elif vid_from_name:
+            meta["url"] = f"https://www.youtube.com/watch?v={vid_from_name}"
+        meta["video_id"] = vid_from_name
+
+        try:
+            meta["duration"] = float(fmt.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            pass
+        try:
+            meta["bit_rate"] = int(float(fmt.get("bit_rate") or 0))
+        except (TypeError, ValueError):
+            pass
+        meta["chapters_count"] = len(data.get("chapters") or [])
+        meta["has_tags"] = bool(raw_title or artist)
+
+        real_v_streams: list[dict[str, Any]] = []
+        a_streams: list[dict[str, Any]] = []
+        for s in streams:
+            ctype = str(s.get("codec_type") or "")
+            disp = s.get("disposition") or {}
+            stags = {str(k).lower(): str(v) for k, v in (s.get("tags") or {}).items()}
+            if ctype == "video" and disp.get("attached_pic") == 1:
+                meta["has_cover"] = True
+                if meta["cover_stream_index"] is None:
+                    meta["cover_stream_index"] = s.get("index")
+                    meta["cover_w"] = int(s.get("width") or 0)
+                    meta["cover_h"] = int(s.get("height") or 0)
+            elif ctype == "attachment" and stags.get("mimetype", "").lower().startswith("image/"):
+                meta["has_cover"] = True
+                if meta["cover_attachment_index"] is None:
+                    meta["cover_attachment_index"] = s.get("index")
+            elif ctype == "video":
+                real_v_streams.append(s)
+            elif ctype == "audio":
+                a_streams.append(s)
+
+        if real_v_streams:
+            v0 = real_v_streams[0]
+            meta["video_codec"] = str(v0.get("codec_name") or "").upper()
+            vw, vh = int(v0.get("width") or 0), int(v0.get("height") or 0)
+            if vw > 0 and vh > 0:
+                meta["resolution"] = f"{vw}×{vh}"
+        if a_streams:
+            a0 = a_streams[0]
+            meta["audio_codec"] = str(a0.get("codec_name") or "").upper()
+            if not meta["bit_rate"]:
+                try:
+                    meta["bit_rate"] = int(float(a0.get("bit_rate") or 0))
+                except (TypeError, ValueError):
+                    pass
+
+        if path.suffix.lower() in AUDIO_EXTS or (not real_v_streams and a_streams):
+            meta["media_type"] = "audio"
+        else:
+            meta["media_type"] = "video"
+    except Exception:
+        pass
+    return meta
+
+
+def _probe_media_meta(path: Path, force: bool = False) -> dict[str, Any]:
+    """Reads embedded tags, streams, chapters and cover-art info via ffprobe (memory + disk cached)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if not force and key in _MEDIA_META_CACHE:
+        return dict(_MEDIA_META_CACHE[key])
+
+    p_str = str(path)
+    if not force:
+        disk = _load_library_meta_disk_cache()
+        rec = disk.get(p_str)
+        if (
+            isinstance(rec, dict)
+            and rec.get("mtime_ns") == st.st_mtime_ns
+            and rec.get("size") == st.st_size
+            and isinstance(rec.get("meta"), dict)
+        ):
+            _MEDIA_META_CACHE[key] = dict(rec["meta"])
+            return dict(rec["meta"])
+
+    meta = _probe_media_meta_raw(path, st)
+    _MEDIA_META_CACHE[key] = dict(meta)
+    disk = _load_library_meta_disk_cache()
+    disk[p_str] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "meta": meta}
+    _save_library_meta_disk_cache(disk)
+    return dict(meta)
+
+
+def _probe_media_meta_batch(paths: list[Path]) -> dict[Path, dict[str, Any]]:
+    """Loads cached metadata and probes uncached/modified files in parallel."""
+    out: dict[Path, dict[str, Any]] = {}
+    if not paths:
+        return out
+    disk = _load_library_meta_disk_cache()
+    to_probe: list[tuple[Path, os.stat_result]] = []
+
+    for p in paths:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        if key in _MEDIA_META_CACHE:
+            out[p] = dict(_MEDIA_META_CACHE[key])
+            continue
+        rec = disk.get(str(p))
+        if (
+            isinstance(rec, dict)
+            and rec.get("mtime_ns") == st.st_mtime_ns
+            and rec.get("size") == st.st_size
+            and isinstance(rec.get("meta"), dict)
+        ):
+            _MEDIA_META_CACHE[key] = dict(rec["meta"])
+            out[p] = dict(rec["meta"])
+            continue
+        to_probe.append((p, st))
+
+    if to_probe:
+        workers = min(8, max(2, len(to_probe)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_probe_media_meta_raw, p, st): (p, st) for p, st in to_probe}
+            for fut in concurrent.futures.as_completed(futs):
+                p, st = futs[fut]
+                try:
+                    meta = fut.result()
+                except Exception:
+                    meta = _probe_media_meta_raw(p, st)
+                key = (str(p), st.st_mtime_ns, st.st_size)
+                _MEDIA_META_CACHE[key] = dict(meta)
+                disk[str(p)] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "meta": meta}
+                out[p] = dict(meta)
+        _save_library_meta_disk_cache(disk)
+
+    return out
+
+
+def _format_media_date(raw: str, mtime: float) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) >= 8:
+        y, m, d = digits[:4], digits[4:6], digits[6:8]
+        return f"{d}/{m}/{y}" if APP_LANG in ("fr", "pt") else f"{y}-{m}-{d}"
+    if len(digits) == 6:
+        y, m = digits[:4], digits[4:6]
+        return f"{m}/{y}" if APP_LANG in ("fr", "pt") else f"{y}-{m}"
+    if len(digits) == 4:
+        return digits
+    return time.strftime("%d/%m/%Y" if APP_LANG in ("fr", "pt") else "%Y-%m-%d", time.localtime(mtime))
+
+
+def _crop_image_square(src: Path, dst: Path) -> bool:
+    """Crops an image to a centered 1:1 square JPG for music album art."""
+    if not shutil.which("ffmpeg") or not src.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-y",
+                "-i", str(src),
+                "-vf", r"crop=min(iw\,ih):min(iw\,ih)",
+                "-frames:v", "1", "-q:v", "2",
+                str(dst),
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+        )
+        return proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 200
+    except Exception:
+        return False
+
+
+def _extract_library_cover(path: Path, meta: dict[str, Any] | None = None) -> Path | None:
+    """Extracts embedded cover art (or video frame fallback) to LIBRARY_COVERS_DIR."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if meta is None:
+        meta = _probe_media_meta(path)
+
+    LIBRARY_COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.sha1(f"{path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")).hexdigest()[:16]
+    dest = LIBRARY_COVERS_DIR / f"{cache_key}.jpg"
+    if dest.is_file() and dest.stat().st_size > 200:
+        return dest
+
+    tmp = LIBRARY_COVERS_DIR / f".tmp_{cache_key}_{os.getpid()}.jpg"
+    ffmpeg_bin = shutil.which("ffmpeg")
+
+    try:
+        # 1. Embedded attached_pic stream
+        c_idx = meta.get("cover_stream_index")
+        if ffmpeg_bin and c_idx is not None:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-i", str(path), "-map", f"0:{c_idx}",
+                    "-frames:v", "1", "-q:v", "2", str(tmp),
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+            )
+            if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, dest)
+                return dest
+
+        # 2. MKV/MKA embedded attachment
+        att_idx = meta.get("cover_attachment_index")
+        if ffmpeg_bin and att_idx is not None:
+            raw_att = LIBRARY_COVERS_DIR / f".att_{cache_key}_{os.getpid()}"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-y", f"-dump_attachment:{att_idx}", str(raw_att), "-i", str(path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+                )
+                if raw_att.is_file() and raw_att.stat().st_size > 200:
+                    proc = subprocess.run(
+                        ["ffmpeg", "-v", "error", "-y", "-i", str(raw_att), "-frames:v", "1", "-q:v", "2", str(tmp)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+                    )
+                    if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                        os.replace(tmp, dest)
+                        return dest
+            finally:
+                raw_att.unlink(missing_ok=True)
+
+        # 3. Cached HD YouTube thumbnail if available locally
+        vid = str(meta.get("video_id") or extract_youtube_id_from_path(path) or "")
+        if vid:
+            cached_yt = thumb_path_for(vid)
+            if cached_yt.is_file() and cached_yt.stat().st_size > 500:
+                return cached_yt
+
+        # 4. Preview frame from video file
+        if ffmpeg_bin and meta.get("media_type") == "video":
+            dur = float(meta.get("duration") or 0.0)
+            seek = max(1.0, min(10.0, dur * 0.12)) if dur > 2.0 else 0.0
+            for ss in (seek, 0.0):
+                proc = subprocess.run(
+                    [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-ss", f"{ss:.2f}", "-i", str(path),
+                        "-frames:v", "1", "-q:v", "2", str(tmp),
+                    ],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+                )
+                if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                    os.replace(tmp, dest)
+                    return dest
+                if ss == 0.0:
+                    break
+    except Exception:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return None
+
+
+def _embed_media_metadata_and_cover(
+    path: Path,
+    cover_path: Path | None = None,
+    tags: dict[str, str] | None = None,
+    square_cover: bool = False,
+) -> bool:
+    """
+    Atomically embeds tags and/or cover art into MP3, M4A, MP4, MKV, MKA, FLAC, OGG/OPUS.
+    Preserves existing streams, chapters, and cover art when cover_path is None.
+    """
+    if not path.is_file() or not shutil.which("ffmpeg"):
+        return False
+
+    ext = path.suffix.lower()
+    tmp_media = path.parent / f".{path.stem}.omayt_tmp{path.suffix}"
+    tmp_cover: Path | None = None
+    eff_cover = cover_path
+
+    try:
+        if eff_cover is not None and eff_cover.is_file() and square_cover:
+            tmp_cover = path.parent / f".{path.stem}.omayt_cov_{os.getpid()}.jpg"
+            if _crop_image_square(eff_cover, tmp_cover):
+                eff_cover = tmp_cover
+
+        # Inspect existing streams to avoid duplicating attached_pic or dropping audio/subtitles
+        real_streams: list[dict[str, Any]] = []
+        if shutil.which("ffprobe"):
+            try:
+                p = subprocess.run(
+                    ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", str(path)],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5.0,
+                )
+                for s in json.loads(p.stdout or "{}").get("streams") or []:
+                    ctype = str(s.get("codec_type") or "")
+                    disp = s.get("disposition") or {}
+                    stags = {str(k).lower(): str(v) for k, v in (s.get("tags") or {}).items()}
+                    is_cov = (ctype == "video" and disp.get("attached_pic") == 1) or (
+                        ctype == "attachment" and stags.get("mimetype", "").lower().startswith("image/")
+                    )
+                    if not is_cov and ctype in ("video", "audio", "subtitle"):
+                        real_streams.append(s)
+            except Exception:
+                pass
+
+        cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(path)]
+        has_new_cover = bool(eff_cover is not None and eff_cover.is_file())
+
+        if ext in (".ogg", ".opus", ".wav"):
+            cmd.extend(["-map", "0", "-c", "copy", "-map_metadata", "0"])
+        elif ext in (".mkv", ".mka"):
+            if has_new_cover and eff_cover is not None:
+                for s in real_streams:
+                    cmd.extend(["-map", f"0:{s['index']}"])
+                if not real_streams:
+                    cmd.extend(["-map", "0:v?", "-map", "0:a", "-map", "0:s?"])
+                att_count = sum(1 for s in real_streams if s.get("codec_type") == "attachment")
+                cmd.extend([
+                    "-c", "copy", "-map_metadata", "0", "-map_chapters", "0",
+                    "-attach", str(eff_cover),
+                    f"-metadata:s:t:{att_count}", "mimetype=image/jpeg",
+                    f"-metadata:s:t:{att_count}", "filename=cover.jpg",
+                ])
+            else:
+                cmd.extend(["-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0"])
+        elif ext == ".mp3":
+            if has_new_cover and eff_cover is not None:
+                cmd.extend([
+                    "-i", str(eff_cover),
+                    "-map", "0:a:0", "-map", "1:v:0",
+                    "-c", "copy", "-map_metadata", "0",
+                    "-write_id3v1", "1", "-id3v2_version", "3",
+                    "-disposition:v:0", "attached_pic",
+                    "-metadata:s:v:0", "title=Album cover",
+                    "-metadata:s:v:0", "comment=Cover (front)",
+                ])
+            else:
+                cmd.extend(["-map", "0", "-c", "copy", "-map_metadata", "0", "-write_id3v1", "1", "-id3v2_version", "3"])
+        elif ext == ".m4a":
+            if has_new_cover and eff_cover is not None:
+                cmd.extend([
+                    "-i", str(eff_cover),
+                    "-map", "0:a:0", "-map", "1:v:0",
+                    "-c", "copy", "-dn", "-map_metadata", "0", "-map_chapters", "0",
+                    "-disposition:v:0", "attached_pic",
+                    "-movflags", "+faststart",
+                ])
+            else:
+                cmd.extend(["-map", "0", "-c", "copy", "-dn", "-map_metadata", "0", "-map_chapters", "0", "-movflags", "+faststart"])
+        elif ext == ".flac":
+            if has_new_cover and eff_cover is not None:
+                cmd.extend([
+                    "-i", str(eff_cover),
+                    "-map", "0:a:0", "-map", "1:v:0",
+                    "-c", "copy", "-map_metadata", "0",
+                    "-disposition:v:0", "attached_pic",
+                ])
+            else:
+                cmd.extend(["-map", "0", "-c", "copy", "-map_metadata", "0"])
+        else:
+            # MP4 / M4V / MOV / WebM
+            if has_new_cover and eff_cover is not None and ext in (".mp4", ".m4v", ".mov"):
+                cmd.extend(["-i", str(eff_cover)])
+                for s in real_streams:
+                    cmd.extend(["-map", f"0:{s['index']}"])
+                if not real_streams:
+                    cmd.extend(["-map", "0:v:0?", "-map", "0:a?"])
+                n_vid = sum(1 for s in real_streams if s.get("codec_type") == "video")
+                if not real_streams:
+                    n_vid = 1
+                cmd.extend([
+                    "-map", "1:v:0",
+                    "-c", "copy", "-dn", "-map_metadata", "0", "-map_chapters", "0",
+                    f"-disposition:v:{n_vid}", "attached_pic",
+                    "-movflags", "+faststart",
+                ])
+            else:
+                cmd.extend(["-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0"])
+                if ext in (".mp4", ".m4v", ".mov"):
+                    cmd.extend(["-dn", "-movflags", "+faststart"])
+
+        if tags:
+            for k, v in tags.items():
+                clean_v = str(v).replace("\0", "")
+                cmd.extend(["-metadata", f"{k}={clean_v}"])
+
+        cmd.append(str(tmp_media))
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45.0)
+        if proc.returncode == 0 and tmp_media.is_file() and tmp_media.stat().st_size > 500:
+            os.replace(tmp_media, path)
+            _invalidate_media_meta_cache(path)
+            return True
+    except Exception:
+        pass
+    finally:
+        tmp_media.unlink(missing_ok=True)
+        if tmp_cover is not None:
+            tmp_cover.unlink(missing_ok=True)
+    return False
+
+
+def _finalize_downloaded_media(
+    path: Path,
+    is_audio: bool,
+    fallback_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ensures downloaded media has embedded tags and cover art (square for audio), then caches cover."""
+    meta = _probe_media_meta(path, force=True)
+    if not meta:
+        return {}
+
+    has_cover = bool(meta.get("has_cover"))
+    cov_w = int(meta.get("cover_w") or 0)
+    cov_h = int(meta.get("cover_h") or 0)
+    needs_square = is_audio and has_cover and cov_w > 0 and cov_h > 0 and abs(cov_w - cov_h) > 4
+    needs_tags = not meta.get("raw_title") or not meta.get("artist")
+
+    if not has_cover or needs_square or needs_tags:
+        cover_src: Path | None = None
+        tmp_ext_cov: Path | None = None
+        try:
+            if has_cover:
+                cover_src = _extract_library_cover(path, meta)
+            if cover_src is None:
+                vid = str(meta.get("video_id") or (fallback_info or {}).get("id") or "")
+                thumb_url = str((fallback_info or {}).get("thumb_url") or "")
+                if vid and not vid.startswith(("http://", "https://")):
+                    cover_src = download_single_thumb(vid, thumb_url)
+                if cover_src is None and not is_audio:
+                    cover_src = _extract_library_cover(path, meta)
+
+            tags_to_set: dict[str, str] = {}
+            fb = fallback_info or {}
+            if not meta.get("raw_title"):
+                t_val = str(fb.get("title") or _clean_stem_title(path)).strip()
+                if t_val and not t_val.startswith(("http://", "https://")):
+                    tags_to_set["title"] = t_val
+            if not meta.get("artist"):
+                a_val = str(fb.get("channel") or "").strip()
+                if a_val and a_val != "YouTube":
+                    tags_to_set["artist"] = a_val
+            if is_audio and not meta.get("album"):
+                alb = tags_to_set.get("artist") or str(meta.get("artist") or "").strip()
+                if alb:
+                    tags_to_set["album"] = alb
+            if not meta.get("url") and fb.get("url"):
+                tags_to_set["purl"] = str(fb["url"])
+
+            if (cover_src is not None and (not has_cover or needs_square)) or tags_to_set:
+                _embed_media_metadata_and_cover(
+                    path,
+                    cover_path=cover_src if (not has_cover or needs_square) else None,
+                    tags=tags_to_set or None,
+                    square_cover=is_audio,
+                )
+        finally:
+            if tmp_ext_cov is not None:
+                tmp_ext_cov.unlink(missing_ok=True)
+
+    meta = _probe_media_meta(path, force=True)
+    _extract_library_cover(path, meta)
+    return meta
+
+
+def _fetch_ytdlp_single_info(target: str) -> dict[str, Any]:
+    """Fetches full video/track metadata JSON via yt-dlp without downloading."""
+    cmd = [
+        YTDLP_BIN,
+        "--extractor-args", EXTRACTOR_ARGS_CLI,
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-playlist",
+        target,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=20.0, env=_subproc_env(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _repair_media_metadata(path: Path) -> tuple[bool, str]:
+    """Fetches YouTube (or cached) metadata & thumbnail and embeds cover + tags into an existing file."""
+    meta = _probe_media_meta(path, force=True)
+    if not meta:
+        return (False, tr("File not found.", "Fichier introuvable.", "Arquivo não encontrado."))
+
+    is_audio = meta.get("media_type") == "audio"
+    vid = str(meta.get("video_id") or extract_youtube_id_from_path(path) or "")
+    target_url = str(meta.get("url") or "") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+
+    yt_info: dict[str, Any] = {}
+    if target_url:
+        yt_info = _fetch_ytdlp_single_info(target_url)
+
+    local_fb: dict[str, Any] = {}
+    if vid:
+        local_fb = get_video_info(vid)
+
+    title = str(yt_info.get("track") or yt_info.get("title") or meta.get("raw_title") or "").strip()
+    if not title:
+        fb_t = str(local_fb.get("title") or "").strip()
+        if fb_t and fb_t != f"YouTube ({vid})":
+            title = fb_t
+    if not title:
+        title = _clean_stem_title(path)
+
+    artist = str(
+        yt_info.get("artist")
+        or yt_info.get("channel")
+        or yt_info.get("uploader")
+        or meta.get("artist")
+        or ""
+    ).strip()
+    if not artist and local_fb.get("channel") and local_fb.get("channel") != "YouTube":
+        artist = str(local_fb["channel"]).strip()
+
+    album = str(yt_info.get("album") or meta.get("album") or "").strip()
+    if is_audio and not album and artist:
+        album = artist
+
+    date_val = str(yt_info.get("upload_date") or meta.get("date") or "").strip()
+    desc = str(yt_info.get("description") or local_fb.get("description") or meta.get("description") or "").strip()
+    webpage_url = str(yt_info.get("webpage_url") or target_url or "").strip()
+
+    tags: dict[str, str] = {"title": title}
+    if artist:
+        tags["artist"] = artist
+    if album:
+        tags["album"] = album
+    if date_val:
+        tags["date"] = date_val
+    if desc and path.suffix.lower() not in (".mp3",):
+        tags["description"] = desc[:4000]
+    if webpage_url:
+        tags["purl"] = webpage_url
+        if path.suffix.lower() != ".mp3":
+            tags["comment"] = webpage_url
+
+    cover_path: Path | None = None
+    thumb_url = str(yt_info.get("thumbnail") or local_fb.get("thumb_url") or "")
+    if vid:
+        cover_path = download_single_thumb(vid, thumb_url)
+    if cover_path is None:
+        cover_path = _extract_library_cover(path, meta)
+
+    ok = _embed_media_metadata_and_cover(
+        path,
+        cover_path=cover_path,
+        tags=tags,
+        square_cover=is_audio,
+    )
+    if ok:
+        new_meta = _probe_media_meta(path, force=True)
+        _extract_library_cover(path, new_meta)
+        return (True, tr("Metadata and cover art updated!", "Métadonnées et jaquette mises à jour !", "Metadados e capa atualizados!"))
+    return (False, tr("Could not update file metadata.", "Impossible de mettre à jour les métadonnées.", "Não foi possível atualizar os metadados."))
+
+
+def _library_entries(sort_mode: int = 0, media_filter: str = "all") -> list[dict[str, Any]]:
+    """
+    Downloaded files enriched with embedded metadata.
+    sort_mode: 0 recent, 1 title, 2 artist, 3 duration, 4 size.
+    media_filter: "all" | "video" | "audio".
+    """
+    files = _list_downloaded_files()
+    meta_map = _probe_media_meta_batch(files)
+    entries: list[dict[str, Any]] = []
+    for p in files:
+        meta = meta_map.get(p) or {}
+        mtype = str(meta.get("media_type") or ("audio" if p.suffix.lower() in AUDIO_EXTS else "video"))
+        if media_filter in ("video", "audio") and mtype != media_filter:
+            continue
+        mtime = float(meta.get("mtime") or 0.0)
+        entries.append({
+            "path": p,
+            "title": str(meta.get("title") or _clean_stem_title(p)),
+            "raw_title": str(meta.get("raw_title") or ""),
+            "artist": str(meta.get("artist") or ""),
+            "album": str(meta.get("album") or ""),
+            "description": str(meta.get("description") or ""),
+            "url": str(meta.get("url") or ""),
+            "video_id": str(meta.get("video_id") or ""),
+            "duration": float(meta.get("duration") or 0.0),
+            "bit_rate": int(meta.get("bit_rate") or 0),
+            "chapters_count": int(meta.get("chapters_count") or 0),
+            "media_type": mtype,
+            "video_codec": str(meta.get("video_codec") or ""),
+            "audio_codec": str(meta.get("audio_codec") or ""),
+            "resolution": str(meta.get("resolution") or ""),
+            "has_cover": bool(meta.get("has_cover")),
+            "cover_stream_index": meta.get("cover_stream_index"),
+            "cover_attachment_index": meta.get("cover_attachment_index"),
+            "cover_w": int(meta.get("cover_w") or 0),
+            "cover_h": int(meta.get("cover_h") or 0),
+            "has_tags": bool(meta.get("has_tags")),
+            "raw_date": str(meta.get("date") or ""),
+            "date": _format_media_date(str(meta.get("date") or ""), mtime),
+            "size": int(meta.get("size") or 0),
+            "mtime": mtime,
+        })
+
+    if sort_mode == 1:
+        entries.sort(key=lambda e: str(e["title"]).lower())
+    elif sort_mode == 2:
+        entries.sort(key=lambda e: (str(e["artist"] or "\uffff").lower(), str(e["title"]).lower()))
+    elif sort_mode == 3:
+        entries.sort(key=lambda e: e["duration"], reverse=True)
+    elif sort_mode == 4:
+        entries.sort(key=lambda e: e["size"], reverse=True)
+    else:
+        entries.sort(key=lambda e: e["mtime"], reverse=True)
+    return entries
+
+
+def format_library_rows(entries: list[dict[str, Any]]) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Formats library entries for fzf and persists an index map for the preview pane."""
+    c_fg = THEME.ansi_fg("foreground")
+    c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_txt = THEME.ansi_fg("light_foreground")
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+
+    index_map: dict[str, dict[str, Any]] = {}
+    lines: list[str] = []
+
+    if not entries:
+        empty_msg = tr(
+            "[No items in this category — press Alt+T to switch tab or Esc to return]",
+            "[Aucun élément dans cette catégorie — Alt+T pour changer d’onglet ou Échap]",
+            "[Nenhum item nesta categoria — pressione Alt+T para trocar de aba ou Esc]",
+        )
+        lines.append(f"__EMPTY__\t{c_mut}{empty_msg}{rst}")
+        save_json_file(LIBRARY_INDEX_FILE, {})
+        return ("\n".join(lines), index_map)
+
+    for idx, e in enumerate(entries, 1):
+        key = f"L{idx:04d}"
+        p: Path = e["path"]
+        serial = {k: (str(v) if isinstance(v, Path) else v) for k, v in e.items()}
+        index_map[key] = serial
+
+        is_aud = e["media_type"] == "audio"
+        icon = "󰎆" if is_aud else "󰕧"
+        ic_col = THEME.ansi_fg("magenta" if is_aud else "cyan", bold=True)
+        cov_icon = f"{c_grn}󰋩{rst}" if e["has_cover"] else f"{c_mut}·{rst}"
+        title = truncate_plain(str(e["title"]).replace("\t", " ").replace("\n", " "), 44)
+        dur = format_duration(int(e["duration"])) if e["duration"] > 0 else "--:--"
+        artist = truncate_plain(str(e["artist"] or "—").replace("\t", " "), 18)
+        sz = _format_bytes(int(e["size"]))
+        lines.append(
+            f"{key}\t"
+            f"{c_mut}{idx:02d}.{rst} {ic_col}{icon}{rst} {cov_icon} "
+            f"{c_fg}{title:<44}{rst} "
+            f"{c_yel}[{dur:>7}]{rst} "
+            f"{c_txt}󰠃 {artist:<18}{rst} "
+            f"{c_mut}{sz:>8}{rst}"
+        )
+
+    save_json_file(LIBRARY_INDEX_FILE, index_map)
+    return ("\n".join(lines), index_map)
+
+
+def render_library_preview_pane(item_key: str) -> None:
+    """Renders HD cover art (preserving 1:1 or 16:9 ratio) and full embedded metadata in fzf preview."""
+    ensure_dirs()
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)
+    lines = int(os.environ.get("FZF_PREVIEW_LINES") or 32)
+
+    c_acc = THEME.ansi_fg("accent", bold=True)
+    c_fg = THEME.ansi_fg("foreground", bold=True)
+    c_txt = THEME.ansi_fg("light_foreground")
+    c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_mag = THEME.ansi_fg("magenta", bold=True)
+    c_cyn = THEME.ansi_fg("cyan", bold=True)
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+    sep = f"{c_mut}{'─' * max(20, min(cols - 2, 76))}{rst}"
+
+    if not item_key or item_key == "__EMPTY__":
+        print(f"\n {c_acc}󰇚 {tr('Downloads Library', 'Bibliothèque de téléchargements', 'Biblioteca de downloads')}{rst}")
+        print(f" {sep}")
+        print(f"\n {c_mut}{tr('Use Alt+T to switch between All / Videos / Music.', 'Utilisez Alt+T pour basculer entre Tout / Vidéos / Musique.', 'Use Alt+T para alternar entre Todos / Vídeos / Músicas.')}{rst}")
+        return
+
+    idx_map = load_json_file(LIBRARY_INDEX_FILE, {})
+    rec = idx_map.get(item_key)
+    if not isinstance(rec, dict) or not rec.get("path"):
+        print(f"\n {c_mut}{tr('Preview unavailable.', 'Aperçu indisponible.', 'Preview indisponível.')}{rst}")
+        return
+
+    path = Path(str(rec["path"]))
+    meta = _probe_media_meta(path) if path.is_file() else rec
+    entry = dict(rec)
+    if meta:
+        entry.update({k: v for k, v in meta.items() if k != "path"})
+
+    cover_path = _extract_library_cover(path, entry) if path.is_file() else None
+    if cover_path and cover_path.is_file():
+        render_thumbnail_to_stdout(cover_path, cols, lines, preserve_aspect=True)
+    else:
+        print(f"\n {c_mut}[{tr('No cover image embedded — press Alt+R to fetch cover & tags', 'Aucune jaquette intégrée — Alt+R pour récupérer la jaquette', 'Sem capa embutida — pressione Alt+R para buscar capa e tags')}]{rst}\n")
+
+    print(f" {sep}")
+    wrap_w = max(28, cols - 4)
+    for line in textwrap.wrap(str(entry.get("title") or path.stem), width=wrap_w)[:2]:
+        print(f" {c_fg}{line}{rst}")
+    print(f" {sep}")
+
+    is_aud = entry.get("media_type") == "audio"
+    ext_u = path.suffix.lstrip(".").upper() or "MEDIA"
+    type_lbl = tr("Music", "Musique", "Música") if is_aud else tr("Video", "Vidéo", "Vídeo")
+    type_icon = "󰎆" if is_aud else "󰕧"
+    type_col = c_mag if is_aud else c_cyn
+    tech_parts = [ext_u]
+    if entry.get("resolution") and not is_aud:
+        tech_parts.append(str(entry["resolution"]))
+    codecs = "/".join(x for x in (entry.get("video_codec"), entry.get("audio_codec")) if x)
+    if codecs:
+        tech_parts.append(codecs)
+    br = int(entry.get("bit_rate") or 0)
+    if br > 0:
+        tech_parts.append(f"{br // 1000} kbps")
+    print(f" {type_col}{type_icon} {type_lbl}{rst} {c_mut}• {' • '.join(tech_parts)}{rst}")
+
+    artist = str(entry.get("artist") or "—")
+    print(f" {c_acc}󰠃 {tr('Artist/Channel:', 'Artiste/Chaîne :', 'Artista/Canal:')}{rst} {c_grn}{truncate_plain(artist, max(16, cols - 20))}{rst}")
+    if entry.get("album"):
+        print(f" {c_acc}󰀥 {tr('Album         :', 'Album          :', 'Álbum         :')}{rst} {c_txt}{truncate_plain(str(entry['album']), max(16, cols - 20))}{rst}")
+
+    dur_val = float(entry.get("duration") or 0.0)
+    dur_str = format_duration(int(dur_val)) if dur_val > 0 else "--:--"
+    sz_str = _format_bytes(int(entry.get("size") or 0))
+    dt_str = _format_media_date(str(entry.get("date") or entry.get("raw_date") or ""), float(entry.get("mtime") or 0.0))
+    chap_n = int(entry.get("chapters_count") or 0)
+    chap_str = f"   {c_acc}󰷐 {tr('Chapters:', 'Chapitres :', 'Capítulos:')}{rst} {c_txt}{chap_n}{rst}" if chap_n > 0 else ""
+    print(
+        f" {c_acc}󰥔 {tr('Runtime:', 'Durée :', 'Duração:')}{rst} {c_yel}{dur_str}{rst}   "
+        f"{c_acc}󰋊 {tr('Size:', 'Taille :', 'Tamanho:')}{rst} {c_txt}{sz_str}{rst}"
+    )
+    print(f" {c_acc}󰃭 {tr('Date   :', 'Date  :', 'Data   :')}{rst} {c_txt}{dt_str}{rst}{chap_str}")
+
+    cw, ch = int(entry.get("cover_w") or 0), int(entry.get("cover_h") or 0)
+    cov_dim = f" ({cw}×{ch})" if cw > 0 and ch > 0 else ""
+    cov_badge = (
+        f"{c_grn}󰋩 {tr('Cover', 'Jaquette', 'Capa')} ✓{cov_dim}{rst}"
+        if entry.get("has_cover")
+        else f"{c_mut}󰋩 {tr('No cover (Alt+R)', 'Sans jaquette (Alt+R)', 'Sem capa (Alt+R)')}{rst}"
+    )
+    tag_badge = (
+        f"{c_grn}󰓹 {tr('Tags', 'Tags', 'Tags')} ✓{rst}"
+        if entry.get("has_tags")
+        else f"{c_mut}󰓹 {tr('No tags (Alt+R)', 'Sans tags (Alt+R)', 'Sem tags (Alt+R)')}{rst}"
+    )
+    print(f" {cov_badge}   {tag_badge}")
+
+    desc = str(entry.get("description") or "").strip()
+    if desc:
+        flat_desc = " ".join(desc.splitlines())
+        for dl in textwrap.wrap(flat_desc, width=wrap_w)[:2]:
+            print(f" {c_mut}{dl}{rst}")
+
+    if entry.get("url"):
+        print(f" {c_acc}󰌷 {tr('Source :', 'Source :', 'Fonte  :')}{rst} {c_mut}{truncate_plain(str(entry['url']), max(16, cols - 14))}{rst}")
+    print(f" {c_acc}󰈔 {tr('File   :', 'Fichier:', 'Arquivo:')}{rst} {c_mut}{truncate_plain(path.name, max(16, cols - 14))}{rst}")
+    print(f" {sep}")
+    print(
+        f" {c_yel}[Enter]{rst} {tr('Play', 'Lire', 'Tocar')}  "
+        f"{c_mag}[Alt+A]{rst} Cava  "
+        f"{c_cyn}[Alt+I]{rst} Terminal  "
+        f"{c_grn}[Alt+R]{rst} {tr('Metadata', 'Métadonnées', 'Metadados')}  "
+        f"{c_yel}[Alt+E]{rst} {tr('Edit', 'Éditer', 'Editar')}"
+    )
+
+
+def _prompt_edit_library_metadata(entry: dict[str, Any]) -> None:
+    """Interactive terminal editor for embedded tags (Title, Artist/Channel, Album, Date)."""
+    c_acc = THEME.ansi_fg("accent", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_red = THEME.ansi_fg("red", bold=True)
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+    path: Path = entry["path"]
+
+    os.system("clear")
+    print(f"\n  {c_acc}󰓹 {tr('Edit Embedded Metadata', 'Éditer les métadonnées intégrées', 'Editar metadados embutidos')} • omayt{rst}")
+    print(f"  {c_mut}{path.name}{rst}")
+    print(f"  {c_mut}{tr('Press Enter to keep the current value (or type - to clear).', 'Appuyez sur Entrée pour conserver la valeur actuelle (ou - pour effacer).', 'Pressione Enter para manter o valor atual (ou - para limpar).')}{rst}\n")
+
+    def ask(label: str, current: str) -> str:
+        shown = current or "—"
+        try:
+            val = input(f"  {c_yel}{label}{rst} [{c_mut}{shown}{rst}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return current
+        if val == "-":
+            return ""
+        return val if val else current
+
+    new_title = ask(tr("Title", "Titre", "Título"), str(entry.get("title") or ""))
+    new_artist = ask(tr("Artist / Channel", "Artiste / Chaîne", "Artista / Canal"), str(entry.get("artist") or ""))
+    new_album = ask(tr("Album", "Album", "Álbum"), str(entry.get("album") or ""))
+    new_date = ask(tr("Date (YYYYMMDD or YYYY)", "Date (AAAAMMJJ ou AAAA)", "Data (AAAAMMDD ou AAAA)"), str(entry.get("raw_date") or ""))
+
+    tags: dict[str, str] = {}
+    if new_title:
+        tags["title"] = new_title
+    if new_artist != entry.get("artist"):
+        tags["artist"] = new_artist
+    if new_album != entry.get("album"):
+        tags["album"] = new_album
+    if new_date != entry.get("raw_date"):
+        tags["date"] = new_date
+
+    if not tags:
+        return
+
+    print(f"\n  {c_mut}{tr('Writing tags cleanly (no re-encode)...', 'Écriture des tags (sans réencodage)...', 'Gravando tags (sem recodificar)...')}{rst}")
+    ok = _embed_media_metadata_and_cover(path, cover_path=None, tags=tags)
+    if ok:
+        print(f"  {c_grn}✓ {tr('Tags updated!', 'Tags mis à jour !', 'Tags atualizados!')}{rst}")
+    else:
+        print(f"  {c_red}✗ {tr('Failed to update tags.', 'Échec de la mise à jour des tags.', 'Falha ao atualizar as tags.')}{rst}")
+    try:
+        input(f"\n  {c_mut}{tr('Press Enter to continue...', 'Appuyez sur Entrée pour continuer...', 'Pressione Enter para continuar...')}{rst}")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _prompt_repair_library_metadata(selected: dict[str, Any], all_entries: list[dict[str, Any]]) -> None:
+    """Repairs/embeds missing cover art and YouTube metadata on one or all library files."""
+    c_acc = THEME.ansi_fg("accent", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_red = THEME.ansi_fg("red", bold=True)
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+
+    missing = [e for e in all_entries if not e.get("has_cover") or not e.get("has_tags")]
+    os.system("clear")
+    print(f"\n  {c_acc}󰋩 {tr('Embed / Repair Metadata & Cover Art', 'Intégrer / réparer métadonnées & jaquette', 'Embutir / reparar metadados e capa')} • omayt{rst}\n")
+    print(f"  {c_grn}[1]{rst} {tr('Selected file:', 'Fichier sélectionné :', 'Arquivo selecionado:')} {selected['title']}")
+    print(f"  {c_yel}[2]{rst} {tr('All files missing cover/tags', 'Tous les fichiers sans jaquette/tags', 'Todos os arquivos sem capa/tags')} ({len(missing)}/{len(all_entries)})")
+    print(f"  {c_mut}[q]{rst} {tr('Cancel', 'Annuler', 'Cancelar')}\n")
+
+    try:
+        ans = input("  > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if ans not in ("1", "2"):
+        return
+
+    targets = [selected] if ans == "1" else (missing if missing else all_entries)
+    print()
+    for i, item in enumerate(targets, 1):
+        p: Path = item["path"]
+        print(f"  {c_mut}[{i}/{len(targets)}]{rst} {item['title']}...")
+        ok, msg = _repair_media_metadata(p)
+        mark = f"{c_grn}✓{rst}" if ok else f"{c_red}✗{rst}"
+        print(f"      {mark} {msg}")
+
+    try:
+        input(f"\n  {c_grn}{tr('Done! Press Enter to return to Library...', 'Terminé ! Appuyez sur Entrée pour revenir à la bibliothèque...', 'Pronto! Pressione Enter para voltar à biblioteca...')}{rst}")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _prompt_delete_library_file(entry: dict[str, Any]) -> bool:
+    c_red = THEME.ansi_fg("red", bold=True)
+    c_yel = THEME.ansi_fg("yellow", bold=True)
+    c_grn = THEME.ansi_fg("green", bold=True)
+    c_mut = THEME.ansi_fg("muted")
+    rst = THEME.reset
+    path: Path = entry["path"]
+
+    os.system("clear")
+    print(f"\n  {c_red}󰆴 {tr('Delete File from Library', 'Supprimer le fichier de la bibliothèque', 'Excluir arquivo da biblioteca')}{rst}\n")
+    print(f"  {c_yel}{entry['title']}{rst}")
+    print(f"  {c_mut}{path}{rst}\n")
+    try:
+        ans = input(f"  {tr('Confirm permanent deletion?', 'Confirmer la suppression définitive ?', 'Confirmar exclusão definitiva?')} {c_yel}[y/N]{rst} > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans not in ("y", "yes", "o", "oui", "s", "sim"):
+        return False
+    try:
+        path.unlink()
+        _invalidate_media_meta_cache(path)
+        print(f"\n  {c_grn}✓ {tr('File deleted.', 'Fichier supprimé.', 'Arquivo excluído.')}{rst}")
+        time.sleep(0.5)
+        return True
+    except OSError as exc:
+        print(f"\n  {c_red}✗ {tr('Could not delete file:', 'Impossible de supprimer :', 'Não foi possível excluir:')}{rst} {exc}")
+        try:
+            input(f"\n  {c_mut}{tr('Press Enter...', 'Appuyez sur Entrée...', 'Pressione Enter...')}{rst}")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+
+
+def run_library_tui(from_menu: bool = False, initial_filter: str = "all") -> int:
+    """Full-featured interactive Downloads Library powered by fzf with HD cover preview and metadata tools."""
+    ensure_dirs()
+    if not shutil.which("fzf"):
+        menu = OmarchyMainMenu()
+        if menu._enter_screen():
+            try:
+                res = menu._show_downloads_library()
+            finally:
+                menu._leave_screen()
+            if res is not None:
+                fp, mode = res
+                meta = _probe_media_meta(fp)
+                play_direct_target(str(fp), str(meta.get("title") or _clean_stem_title(fp)), mode=mode, is_local=True, meta=meta)
+        return 0
+
+    script = str(Path(__file__).resolve())
+    media_filter = initial_filter if initial_filter in ("all", "video", "audio") else "all"
+    sort_mode = 0
+    selected_path: Path | None = None
+
+    tab_cycle = ("all", "video", "audio")
+    sort_names = (
+        tr("Recent", "Récents", "Recentes"),
+        tr("Title", "Titre", "Título"),
+        tr("Artist", "Artiste", "Artista"),
+        tr("Duration", "Durée", "Duração"),
+        tr("Size", "Taille", "Tamanho"),
+    )
+
+    while True:
+        all_entries = _library_entries(sort_mode=sort_mode, media_filter="all")
+        if not all_entries:
+            os.system("clear")
+            c_blu = THEME.ansi_fg("blue", bold=True)
+            c_acc = THEME.ansi_fg("accent", bold=True)
+            c_yel = THEME.ansi_fg("yellow", bold=True)
+            c_mut = THEME.ansi_fg("muted")
+            rst = THEME.reset
+            print(f"\n  {c_blu}󰇚 {tr('Downloads Library', 'Bibliothèque de téléchargements', 'Biblioteca de downloads')} • omayt{rst}")
+            print(f"  {c_mut}{DOWNLOAD_DIR}{rst}\n")
+            print(f"  {c_yel}{tr('Your library is empty.', 'Votre bibliothèque est vide.', 'Sua biblioteca está vazia.')}{rst}")
+            print(f"  {c_mut}{tr('Use Alt+D on any video/song in YouTube Search to download MP4, MP3 or M4A with cover art and metadata.', 'Utilisez Alt+D dans la recherche YouTube pour télécharger en MP4, MP3 ou M4A avec jaquette et tags.', 'Use Alt+D em qualquer vídeo ou música na busca do YouTube para baixar em MP4, MP3 ou M4A com capa e metadados.')}{rst}\n")
+            try:
+                ans = input(
+                    f"  {c_acc}[s]{rst} {tr('Search YouTube', 'Rechercher sur YouTube', 'Buscar no YouTube')}  •  "
+                    f"{c_yel}{tr('[Enter/q]', '[Entrée/q]', '[Enter/q]')}{rst} {tr('Back', 'Retour', 'Voltar')} > "
+                ).strip().lower()
+                if ans == "s":
+                    run_tui(from_menu=from_menu)
+                    continue
+            except (EOFError, KeyboardInterrupt):
+                pass
+            return 0
+
+        if media_filter == "all":
+            entries = all_entries
+        else:
+            entries = [e for e in all_entries if e["media_type"] == media_filter]
+
+        v_cnt = sum(1 for e in all_entries if e["media_type"] == "video")
+        a_cnt = sum(1 for e in all_entries if e["media_type"] == "audio")
+        total_sz = _format_bytes(sum(int(e["size"]) for e in entries))
+
+        rows_text, index_map = format_library_rows(entries)
+        load_pos = "pos(1)"
+        if selected_path is not None and entries:
+            idx_found = next((i for i, e in enumerate(entries) if e["path"] == selected_path), None)
+            if idx_found is not None:
+                load_pos = f"pos({idx_found + 1})"
+
+        tab_all = tr("All", "Tous", "Todos")
+        tab_vid = tr("Videos", "Vidéos", "Vídeos")
+        tab_aud = tr("Music", "Musique", "Músicas")
+        tabs_lbl = (
+            f"{'▸' if media_filter == 'all' else ''}{tab_all}({len(all_entries)}) · "
+            f"{'▸' if media_filter == 'video' else ''}{tab_vid}({v_cnt}) · "
+            f"{'▸' if media_filter == 'audio' else ''}{tab_aud}({a_cnt})"
+        )
+
+        esc_hint = f" │ Esc:{tr('Menu', 'Menu', 'Menu')}" if from_menu else f" │ Esc:{tr('Quit', 'Quitter', 'Sair')}"
+        header_bar = (
+            f"Enter:{tr('Play', 'Lire', 'Tocar')} │ "
+            f"Alt-A:󰎆 Cava │ Alt-I:{tr('Terminal', 'Terminal', 'Terminal')} │ "
+            f"Alt-P:{tr('Play All', 'Tout lire', 'Tocar tudo')} │ "
+            f"Alt-T:{tr('Tab', 'Onglet', 'Aba')} │ "
+            f"Alt-S:{sort_names[sort_mode]} │ "
+            f"Alt-R:{tr('Fix Meta', 'Métas', 'Metadados')} │ "
+            f"Alt-E:{tr('Edit', 'Éditer', 'Editar')} │ "
+            f"Alt-D:{tr('Del', 'Sup.', 'Exc.')}{esc_hint}"
+        )
+
+        fzf_cmd = [
+            "fzf",
+            "--ansi",
+            "--layout=reverse",
+            "--height=100%",
+            "--border=rounded",
+            f"--border-label= 󰇚 {tr('Downloads Library', 'Bibliothèque', 'Biblioteca')} [{tabs_lbl} • {sort_names[sort_mode]} • {total_sz}] ",
+            "--border-label-pos=3",
+            f"--preview-label= 󰋩 {tr('Cover Art & Metadata', 'Jaquette & métadonnées', 'Capa & Metadados')} ",
+            "--delimiter=\t",
+            "--with-nth=2..",
+            f"--prompt=  {tr('Filter library', 'Filtrer la bibliothèque', 'Filtrar biblioteca')} > ",
+            f"--header={header_bar}",
+            "--header-first",
+            "--preview-window=right:52%:border-rounded:wrap",
+            f"--preview=python3 {shlex.quote(script)} --internal-library-preview {{1}}",
+            f"--bind=load:{load_pos}",
+            "--bind=enter:print(play)+accept",
+            "--bind=alt-a:print(audio)+accept",
+            "--bind=alt-i:print(inline-pixels)+accept",
+            "--bind=alt-b:print(inline-blocks)+accept",
+            "--bind=alt-w:print(window)+accept",
+            "--bind=alt-p:print(play-all)+accept",
+            "--bind=alt-t:print(tab)+accept",
+            "--bind=alt-s:print(sort)+accept",
+            "--bind=alt-r:print(repair)+accept",
+            "--bind=alt-e:print(edit)+accept",
+            "--bind=alt-l:print(link)+accept",
+            "--bind=alt-o:print(folder)+accept",
+            "--bind=alt-d:print(delete)+accept",
+            "--bind=del:print(delete)+accept",
+            THEME.fzf_color_arg(),
+        ]
+
+        fzf_env = _subproc_env()
+        fzf_env["SHELL"] = "/bin/sh"
+        proc = subprocess.run(
+            fzf_cmd,
+            input=rows_text,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=fzf_env,
+        )
+
+        if proc.returncode != 0 and not proc.stdout:
+            break
+
+        out_lines = proc.stdout.splitlines()
+        action = out_lines[0].strip() if len(out_lines) >= 1 else "play"
+        selected_line = out_lines[1] if len(out_lines) >= 2 else ""
+        item_key = selected_line.split("\t", 1)[0].strip() if "\t" in selected_line else ""
+
+        chosen_entry: dict[str, Any] | None = None
+        chosen_idx = 0
+        if item_key in index_map:
+            chosen_path = Path(str(index_map[item_key]["path"]))
+            for i, e in enumerate(entries):
+                if e["path"] == chosen_path:
+                    chosen_entry = e
+                    chosen_idx = i
+                    selected_path = chosen_path
+                    break
+
+        if action == "tab":
+            media_filter = tab_cycle[(tab_cycle.index(media_filter) + 1) % len(tab_cycle)]
+            continue
+        if action == "sort":
+            sort_mode = (sort_mode + 1) % len(sort_names)
+            continue
+        if action == "folder":
+            if shutil.which("xdg-open"):
+                subprocess.Popen(
+                    ["xdg-open", str(DOWNLOAD_DIR)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            continue
+
+        if chosen_entry is None:
+            continue
+
+        p = chosen_entry["path"]
+        if action == "play":
+            mode = "audio" if chosen_entry["media_type"] == "audio" else "window"
+            play_direct_target(str(p), str(chosen_entry["title"]), mode=mode, is_local=True, meta=chosen_entry)
+        elif action in ("audio", "inline-pixels", "inline-blocks", "window"):
+            play_direct_target(str(p), str(chosen_entry["title"]), mode=action, is_local=True, meta=chosen_entry)
+        elif action == "play-all":
+            _play_local_playlist(entries, start_idx=chosen_idx, audio_only=(media_filter == "audio"))
+        elif action == "repair":
+            _prompt_repair_library_metadata(chosen_entry, all_entries)
+        elif action == "edit":
+            _prompt_edit_library_metadata(chosen_entry)
+        elif action == "link":
+            clip_val = str(chosen_entry.get("url") or p)
+            if shutil.which("wl-copy"):
+                subprocess.run(["wl-copy", clip_val], stderr=subprocess.DEVNULL)
+            if shutil.which("notify-send"):
+                subprocess.run(
+                    ["notify-send", "omayt", f"{tr('Copied:', 'Copié :', 'Copiado:')}\n{clip_val}"],
+                    stderr=subprocess.DEVNULL,
+                )
+        elif action == "delete":
+            _prompt_delete_library_file(chosen_entry)
+
+    return 0
 
 
 def _get_clipboard_text() -> str:
@@ -3072,12 +4603,17 @@ class OmarchyMainMenu:
                 "Ouvre directement l’interface fzf avec l’aperçu des vignettes Sixel/Kitty", 'Abre direto a interface fzf com preview de miniaturas Sixel/Kitty',
             )
 
-        dl_word = tr("file", "fichier", 'arquivo')
-        dl_badge = (
-            f"{len(downloads)} {dl_word}" + ("s" if len(downloads) != 1 else "")
-            if downloads
-            else tr("empty", "vide", 'vazio')
-        )
+        v_cnt = sum(1 for p in downloads if p.suffix.lower() not in AUDIO_EXTS)
+        a_cnt = len(downloads) - v_cnt
+        if v_cnt and a_cnt:
+            vw = tr("vid", "vid.", "vídeo") if v_cnt == 1 else tr("vids", "vid.", "vídeos")
+            aw = tr("song", "titre", "música") if a_cnt == 1 else tr("songs", "titres", "músicas")
+            dl_badge = f"{v_cnt} {vw} • {a_cnt} {aw}"
+        elif downloads:
+            dl_word = tr("file", "fichier", "arquivo")
+            dl_badge = f"{len(downloads)} {dl_word}" + ("s" if len(downloads) != 1 else "")
+        else:
+            dl_badge = tr("empty", "vide", "vazio")
         hist_word = tr("video", "vidéo", 'vídeo')
         hist_badge = f"{len(watch_hist)} {hist_word}" + ("s" if len(watch_hist) != 1 else "")
 
@@ -3147,8 +4683,9 @@ class OmarchyMainMenu:
                 "label": tr("Downloads Library", "Bibliothèque de téléchargements", 'Biblioteca de downloads'),
                 "badge": dl_badge,
                 "desc": tr(
-                    "Play MP4 videos and MP3 songs saved in ~/Videos/omayt",
-                    "Lire les vidéos MP4 et les morceaux MP3 enregistrés dans ~/Videos/omayt", 'Reproduzir vídeos MP4 e músicas MP3 salvos em ~/Videos/omayt',
+                    "Browse & play local videos/music in ~/Videos/omayt with cover art and metadata",
+                    "Parcourir et lire vidéos/musiques dans ~/Videos/omayt avec jaquette et tags",
+                    "Explorar e reproduzir vídeos/músicas em ~/Videos/omayt com capa e metadados",
                 ),
             },
             {
@@ -3823,22 +5360,31 @@ class OmarchyMainMenu:
                 url += key
 
     def _show_downloads_library(self) -> tuple[Path, str] | None:
-        """Interactive browser for the files downloaded to ~/Videos/omayt."""
+        """Interactive browser for the files downloaded to ~/Videos/omayt (shows embedded metadata)."""
         assert self.tty_fd is not None
-        files = _list_downloaded_files()
+        sort_mode = 0
+        entries = _library_entries(sort_mode)
         sel = 0
+        confirm_delete = False
+        feedback = ""
         audio_exts = {".mp3", ".m4a", ".opus", ".flac", ".ogg", ".wav"}
+        sort_names = (
+            tr("recent", "récents", "recentes"),
+            tr("name", "nom", "nome"),
+            tr("size", "taille", "tamanho"),
+        )
 
         while True:
             term = shutil.get_terminal_size((100, 32))
-            cols, rows = max(54, term.columns), max(16, term.lines)
-            card_w = max(54, min(cols - 4, 78))
+            cols, rows = max(54, term.columns), max(18, term.lines)
+            card_w = max(54, min(cols - 4, 84))
             inner_w = card_w - 4
             lm = " " * max(0, (cols - card_w) // 2)
 
             c_acc = THEME.ansi_fg("accent", bold=True)
             c_blu = THEME.ansi_fg("blue", bold=True)
             c_mag = THEME.ansi_fg("magenta", bold=True)
+            c_grn = THEME.ansi_fg("green", bold=True)
             c_fg = THEME.ansi_fg("bright_foreground", bold=True)
             c_txt = THEME.ansi_fg("light_foreground")
             c_yel = THEME.ansi_fg("yellow", bold=True)
@@ -3849,17 +5395,19 @@ class OmarchyMainMenu:
             dim_b = THEME.ansi_fg("muted")
             sel_bg = THEME.ansi_rgb_bg(*THEME.blend_rgb(THEME.rgb("lighter_background"), THEME.rgb("blue"), 0.16))
 
+            total_sz = sum(e["size"] for e in entries)
+            right_title = f"~/Videos/omayt ({len(entries)} • {_format_bytes(total_sz)})"
             lines: list[str] = []
             lines.append(
                 lm + self._box_top(
                     inner_w,
                     f"{c_blu}󰇚 {tr('Downloads Library', 'Bibliothèque de téléchargements', 'Biblioteca de downloads')}{rst}",
-                    f"{c_mut}~/Videos/omayt ({len(files)}){rst}",
+                    f"{c_mut}{truncate_plain(right_title, max(12, inner_w // 2))}{rst}",
                     b_col,
                 )
             )
 
-            if not files:
+            if not entries:
                 lines.append(lm + self._box_line("", inner_w, b_col))
                 empty_txt = truncate_plain(
                     tr(
@@ -3872,48 +5420,90 @@ class OmarchyMainMenu:
                 lines.append(lm + self._box_line(f" {c_mut}{empty_txt}{rst}", inner_w, b_col))
                 tip_txt = truncate_plain(
                     tr(
-                        "Use Alt+D in the TUI to download MP4 or MP3 files.",
-                        "Utilisez Alt+D dans la TUI pour télécharger des fichiers MP4 ou MP3.", 'Use Alt+D na TUI para baixar arquivos MP4 ou MP3.',
+                        "Use Alt+D in the TUI to download MP4 or MP3 files (with cover art and tags).",
+                        "Utilisez Alt+D dans la TUI pour télécharger des MP4 ou MP3 (jaquette et tags inclus).",
+                        "Use Alt+D na TUI para baixar MP4 ou MP3 (com capa e tags).",
                     ),
                     inner_w - 2,
                 )
                 lines.append(lm + self._box_line(f" {c_txt}{tip_txt}{rst}", inner_w, b_col))
                 lines.append(lm + self._box_line("", inner_w, b_col))
             else:
-                max_vis = max(5, min(len(files), rows - 10))
-                start = max(0, min(sel - max_vis // 2, len(files) - max_vis))
-                for idx in range(start, start + max_vis):
-                    p = files[idx]
+                sel = max(0, min(sel, len(entries) - 1))
+                max_vis = max(4, min(len(entries), rows - 14))
+                start = max(0, min(sel - max_vis // 2, len(entries) - max_vis))
+                for idx in range(start, min(len(entries), start + max_vis)):
+                    e = entries[idx]
+                    p = e["path"]
                     is_aud = p.suffix.lower() in audio_exts
                     icon = "󰎆" if is_aud else "󰕧"
                     ic_col = THEME.ansi_fg("magenta" if is_aud else "cyan", bold=(idx == sel))
-                    try:
-                        sz = _format_bytes(p.stat().st_size)
-                    except OSError:
-                        sz = "—"
-                    name_max = max(16, inner_w - len(sz) - 12)
-                    disp = truncate_plain(p.stem, name_max)
+                    cover_mark = "󰋩" if e["has_cover"] else " "
+                    dur_txt = format_duration(int(e["duration"])) if e["duration"] > 0 else "--:--"
+                    sz = _format_bytes(e["size"])
+                    meta_txt = f"{dur_txt}  {sz}"
+                    name_max = max(12, inner_w - len(meta_txt) - 12)
+                    disp = truncate_plain(str(e["title"]), name_max)
                     if idx == sel:
-                        left = f"{c_blu}┃ ❯{sel_bg} {ic_col}{icon}  {c_fg}{disp}"
-                        right = f"\033[22m{c_yel}{sz} "
+                        left = f"{c_blu}┃ ❯{sel_bg} {ic_col}{icon} {c_grn}{cover_mark}{sel_bg} {c_fg}{disp}"
+                        right = f"\033[22m{c_yel}{meta_txt} "
                         gap = max(1, inner_w - visible_len(left) - visible_len(right))
                         lines.append(lm + self._box_line(f"{left}{' ' * gap}{right}", inner_w, b_col, bg=sel_bg))
                     else:
-                        left = f"    {ic_col}{icon}{rst}  {c_txt}{disp}{rst}"
-                        right = f"{c_mut}{sz}{rst} "
+                        left = f"    {ic_col}{icon}{rst} {c_grn}{cover_mark}{rst} {c_txt}{disp}{rst}"
+                        right = f"{c_mut}{meta_txt}{rst} "
                         gap = max(1, inner_w - visible_len(left) - visible_len(right))
                         lines.append(lm + self._box_line(f"{left}{' ' * gap}{right}", inner_w, b_col))
 
+                # Detail panel for the selected file
+                cur = entries[sel]
+                lines.append(lm + self._box_div(inner_w, dim_b))
+                ch_lbl = tr("Channel:", "Chaîne :", "Canal:")
+                dt_lbl = tr("Date:", "Date :", "Data:")
+                artist = cur["artist"] or "—"
+                d1 = truncate_plain(f"{ch_lbl} {artist}   {dt_lbl} {cur['date']}", inner_w - 3)
+                lines.append(lm + self._box_line(f" {c_acc}󰠃{rst} {c_txt}{d1}{rst}", inner_w, b_col))
+                cover_state = (
+                    f"{c_grn}󰋩 {tr('cover', 'jaquette', 'capa')} ✓{rst}"
+                    if cur["has_cover"]
+                    else f"{c_mut}󰋩 {tr('no cover', 'sans jaquette', 'sem capa')}{rst}"
+                )
+                tags_state = (
+                    f"{c_grn}󰓹 {tr('tags', 'tags', 'tags')} ✓{rst}"
+                    if cur["has_tags"]
+                    else f"{c_mut}󰓹 {tr('no tags', 'sans tags', 'sem tags')}{rst}"
+                )
+                fname = truncate_plain(cur["path"].name, max(10, inner_w - 36))
+                lines.append(lm + self._box_line(f" {cover_state}  {tags_state}  {c_mut}{fname}{rst}", inner_w, b_col))
+
             lines.append(lm + self._box_div(inner_w, dim_b))
-            if files:
+            if confirm_delete and entries:
+                name_c = truncate_plain(str(entries[sel]["title"]), max(10, inner_w - 40))
                 hint = (
-                    f" {c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {c_mut}{tr('Play', 'Lire', 'Reproduzir')}{rst}   "
-                    f"{c_mag}[a]{rst} {c_mut}Cava{rst}   "
-                    f"{c_acc}[i]{rst} {c_mut}{tr('Terminal', 'Terminal', 'Terminal')}{rst}   "
+                    f" {c_red}{tr('Delete', 'Supprimer', 'Excluir')} “{name_c}”?{rst} "
+                    f"{c_yel}[y]{rst} {c_mut}{tr('yes', 'oui', 'sim')}{rst}  "
+                    f"{c_yel}[n]{rst} {c_mut}{tr('no', 'non', 'não')}{rst}"
+                )
+            elif entries:
+                hint = (
+                    f" {c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {c_mut}{tr('Play', 'Lire', 'Reproduzir')}{rst}  "
+                    f"{c_mag}[a]{rst} {c_mut}Cava{rst}  "
+                    f"{c_acc}[i]{rst} {c_mut}{tr('Terminal', 'Terminal', 'Terminal')}{rst}  "
+                    f"{c_yel}[s]{rst} {c_mut}{sort_names[sort_mode]}{rst}  "
+                    f"{c_red}[d]{rst} {c_mut}{tr('Delete', 'Suppr.', 'Excluir')}{rst}  "
                     f"{c_red}{tr('[q/Esc]', '[q/Échap]', '[q/Esc]')}{rst} {c_mut}{tr('Back', 'Retour', 'Voltar')}{rst}"
                 )
+                if visible_len(hint) > inner_w:
+                    hint = (
+                        f" {c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {c_mut}{tr('Play', 'Lire', 'Tocar')}{rst}  "
+                        f"{c_yel}[s]{rst} {c_mut}{sort_names[sort_mode]}{rst}  "
+                        f"{c_red}[d]{rst} {c_mut}{tr('Del', 'Sup.', 'Exc.')}{rst}  "
+                        f"{c_red}[q]{rst} {c_mut}{tr('Back', 'Retour', 'Voltar')}{rst}"
+                    )
             else:
                 hint = f" {c_red}{tr('[Enter/q/Esc]', '[Entrée/q/Échap]', '[Enter/q/Esc]')}{rst} {c_mut}{tr('Back to Main Menu', 'Retour au menu principal', 'Voltar ao menu principal')}{rst}"
+            if feedback and not confirm_delete:
+                hint = f" {c_grn}✓{rst} {c_fg}{truncate_plain(feedback, inner_w - 4)}{rst}"
             lines.append(lm + self._box_line(hint, inner_w, b_col))
             lines.append(lm + self._box_bot(inner_w, b_col))
 
@@ -3925,24 +5515,45 @@ class OmarchyMainMenu:
             key = _read_key(self.tty_fd, timeout=0.15)
             if key is None:
                 continue
+            feedback = ""
+            if confirm_delete:
+                if key in ("y", "Y") and entries:
+                    victim = entries[sel]["path"]
+                    try:
+                        victim.unlink()
+                        _invalidate_media_meta_cache(victim)
+                        feedback = tr("File deleted.", "Fichier supprimé.", "Arquivo excluído.")
+                    except OSError:
+                        feedback = tr("Could not delete the file.", "Impossible de supprimer le fichier.", "Não foi possível excluir o arquivo.")
+                    entries = _library_entries(sort_mode)
+                    sel = max(0, min(sel, len(entries) - 1))
+                confirm_delete = False
+                continue
             if key in ("ESC", "CTRL_C", "q", "Q"):
                 return None
-            if not files:
+            if not entries:
                 if key == "ENTER":
                     return None
                 continue
             if key in ("DOWN", "j", "J"):
-                sel = (sel + 1) % len(files)
+                sel = (sel + 1) % len(entries)
             elif key in ("UP", "k", "K"):
-                sel = (sel - 1) % len(files)
+                sel = (sel - 1) % len(entries)
             elif key == "ENTER":
-                chosen = files[sel]
+                chosen = entries[sel]["path"]
                 mode = "audio" if chosen.suffix.lower() in audio_exts else "window"
                 return (chosen, mode)
             elif key in ("a", "A"):
-                return (files[sel], "audio")
+                return (entries[sel]["path"], "audio")
             elif key in ("i", "I"):
-                return (files[sel], "inline-pixels")
+                return (entries[sel]["path"], "inline-pixels")
+            elif key in ("s", "S"):
+                keep = entries[sel]["path"]
+                sort_mode = (sort_mode + 1) % 3
+                entries = _library_entries(sort_mode)
+                sel = next((i for i, e in enumerate(entries) if e["path"] == keep), 0)
+            elif key in ("d", "D", "DEL"):
+                confirm_delete = True
 
     def _show_diagnostics(self) -> None:
         """System diagnostics, active Omarchy palette and cache maintenance screen."""
@@ -4164,14 +5775,20 @@ class OmarchyMainMenu:
                 )
             elif key in ("c", "C"):
                 removed = 0
-                if THUMBS_DIR.is_dir():
-                    for entry in list(THUMBS_DIR.iterdir()):
-                        try:
-                            if entry.is_file():
-                                entry.unlink()
-                                removed += 1
-                        except OSError:
-                            pass
+                for d in (THUMBS_DIR, LIBRARY_COVERS_DIR):
+                    if d.is_dir():
+                        for entry in list(d.iterdir()):
+                            try:
+                                if entry.is_file():
+                                    entry.unlink()
+                                    removed += 1
+                            except OSError:
+                                pass
+                _MEDIA_META_CACHE.clear()
+                try:
+                    LIBRARY_META_CACHE_FILE.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 feedback = tr(
                     f"Cache cleared: {removed} thumbnail files removed.",
                     f"Cache vidé : {removed} fichiers de vignettes supprimés.",
@@ -4271,6 +5888,9 @@ class OmarchyMainMenu:
                                 payload = res
                                 break
                         elif chosen_id == "downloads":
+                            if shutil.which("fzf") and _list_downloaded_files():
+                                action_id = "library"
+                                break
                             res_dl = self._show_downloads_library()
                             if res_dl is not None:
                                 action_id = "local_go"
@@ -4307,6 +5927,9 @@ class OmarchyMainMenu:
                                         payload = res
                                         break
                                 elif chosen_id == "downloads":
+                                    if shutil.which("fzf") and _list_downloaded_files():
+                                        action_id = "library"
+                                        break
                                     res_dl = self._show_downloads_library()
                                     if res_dl is not None:
                                         action_id = "local_go"
@@ -4349,9 +5972,18 @@ class OmarchyMainMenu:
                     play_video(vid, mode=mode)
                 else:
                     play_direct_target(url_str, url_str, mode=mode, is_local=False)
+            elif action_id == "library":
+                run_library_tui(from_menu=True)
             elif action_id == "local_go":
                 file_path, mode = payload
-                play_direct_target(str(file_path), file_path.stem, mode=mode, is_local=True)
+                meta = _probe_media_meta(file_path)
+                play_direct_target(
+                    str(file_path),
+                    str(meta.get("title") or _clean_stem_title(file_path)),
+                    mode=mode,
+                    is_local=True,
+                    meta=meta,
+                )
 
 
 def run_main_menu() -> int:
@@ -4560,6 +6192,7 @@ def run_tui(
             f"{enter_hint} │ Ctrl-S:{tr('Search', 'Chercher', 'Buscar')}{filter_hint}{more_hint} │ "
             f"Alt-I:{tr('Terminal', 'Terminal', 'Terminal')} │ "
             f"Alt-A:󰎆 Cava │ Alt-D:{tr('Download', 'Téléch.', 'Baixar')} │ "
+            f"Ctrl-B:{tr('Library', 'Biblio.', 'Biblioteca')} │ "
             f"Ctrl-H:{tr('History', 'Histo.', 'Histórico')}{esc_hint}"
         )
 
@@ -4603,6 +6236,7 @@ def run_tui(
             "--bind=alt-m:print(more)+accept",
             "--bind=ctrl-e:print(more)+accept",
             "--bind=ctrl-h:print(history)+accept",
+            "--bind=ctrl-b:print(library)+accept",
             "--bind=alt-i:print(alt-i)+accept",
             "--bind=ctrl-t:print(ctrl-t)+accept",
             "--bind=alt-b:print(alt-b)+accept",
@@ -4638,6 +6272,10 @@ def run_tui(
             if "\t" in selected_line
             else ""
         )
+
+        if action == "library":
+            run_library_tui(from_menu=True)
+            continue
 
         if action == "filter":
             picked = choose_search_filter_tui(current_filter)
@@ -4838,6 +6476,12 @@ def print_help() -> None:
             "Abre a TUI direto no histórico de vídeos assistidos",
         ),
         row(
+            ("omayt -b / --library", "omayt -b / --library", "omayt -b / --library"),
+            "Opens the Downloads Library directly (local videos & music)",
+            "Ouvre directement la bibliothèque de téléchargements (vidéos & musiques)",
+            "Abre direto a Biblioteca de downloads (vídeos e músicas)",
+        ),
+        row(
             ("omayt --fix-ytdlp", "omayt --fix-ytdlp", "omayt --fix-ytdlp"),
             "Applies the fixes (-tv_samsung, no AV1 and VA-API) system-wide",
             "Applique les correctifs (-tv_samsung, pas d’AV1 et VA-API) au système",
@@ -4901,15 +6545,21 @@ def print_help() -> None:
         ),
         row(
             ("Alt+D", "Alt+D", "Alt+D"),
-            "Download video (MP4) or audio (MP3) to ~/Videos/omayt",
-            "Télécharger la vidéo (MP4) ou l’audio (MP3) dans ~/Videos/omayt",
-            "Baixar o vídeo (MP4) ou o áudio (MP3) em ~/Videos/omayt",
+            "Download video (MP4) or audio (MP3/M4A) with cover art & metadata to ~/Videos/omayt",
+            "Télécharger vidéo (MP4) ou audio (MP3/M4A) avec jaquette & tags dans ~/Videos/omayt",
+            "Baixar vídeo (MP4) ou áudio (MP3/M4A) com capa e metadados em ~/Videos/omayt",
         ),
         row(
             ("Alt+L", "Alt+L", "Alt+L"),
             "Copy the video link to the clipboard (wl-copy)",
             "Copier le lien de la vidéo dans le presse-papiers (wl-copy)",
             "Copiar o link do vídeo para a área de transferência (wl-copy)",
+        ),
+        row(
+            ("Ctrl+B", "Ctrl+B", "Ctrl+B"),
+            "Open the Downloads Library (local videos & music)",
+            "Ouvrir la bibliothèque de téléchargements (vidéos & musiques)",
+            "Abrir a Biblioteca de downloads (vídeos e músicas)",
         ),
         row(
             ("Ctrl+H", "Ctrl+H", "Ctrl+H"),
@@ -4979,6 +6629,9 @@ def main(argv: list[str]) -> int:
     if cmd in ("-H", "--history"):
         return run_tui(start_in_history=True)
 
+    if cmd in ("-b", "--library", "--downloads"):
+        return run_library_tui(from_menu=False)
+
     if cmd == "--fix-ytdlp":
         ensure_dirs()
         ok = ensure_global_ytdlp_fix()
@@ -5040,6 +6693,11 @@ def main(argv: list[str]) -> int:
         item_id = argv[1] if len(argv) > 1 else ""
         curr_q = " ".join(argv[2:]) if len(argv) > 2 else ""
         render_preview_pane(item_id, curr_q)
+        return 0
+
+    if cmd == "--internal-library-preview":
+        item_key = argv[1] if len(argv) > 1 else ""
+        render_library_preview_pane(item_key)
         return 0
 
     if cmd == "--internal-prefetch":

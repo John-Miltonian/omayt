@@ -4,20 +4,20 @@
 
 **Un client YouTube de terminal rapide et visuel, sans API — conçu pour l'écosystème [Omarchy Linux](https://omarchy.org).**
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-89b4fa?style=for-the-badge)](https://github.com/sabb4th/omayt/releases)
+[![Version](https://img.shields.io/badge/version-v1.5.0-89b4fa?style=for-the-badge)](https://github.com/sabb4th/omayt/releases)
 [![Platform](https://img.shields.io/badge/platform-Omarchy%20%7C%20Arch%20Linux-a6e3a1?style=for-the-badge)](https://omarchy.org)
 [![Python](https://img.shields.io/badge/python-Zero%20pip%20deps-94e2d5?style=for-the-badge)](./omayt)
 [![Graphics](https://img.shields.io/badge/thumbnails-Sixel%20HD%20%C2%B7%20Kitty-f5c2e7?style=for-the-badge)](./omayt)
 [![Audio](https://img.shields.io/badge/audio-Cava%20FFT%2060%20FPS-fab387?style=for-the-badge)](./omayt)
 [![License](https://img.shields.io/badge/license-MIT-f9e2af?style=for-the-badge)](./LICENSE)
 
-[Points forts](#-ce-qui-le-rend-bon) • [Captures](#️-captures-décran) • [Nouveautés](#-nouveautés-de-la-v140) • [Modes de lecture](#-4-modes-de-lecture) • [Installation](#-dépendances--installation) • [CLI](#-utilisation-cli) • [Raccourcis](#️-raccourcis) • [Stockage](#️-stockage-local)
+[Points forts](#-ce-qui-le-rend-bon) • [Captures](#️-captures-décran) • [Nouveautés](#-nouveautés-de-la-v150) • [Modes de lecture](#-4-modes-de-lecture) • [Installation](#-dépendances--installation) • [CLI](#-utilisation-cli) • [Raccourcis](#️-raccourcis) • [Stockage](#️-stockage-local)
 
 <br />
 
-<img src="assets/preview.png" alt="omayt v1.4.0 — Menu principal sur Omarchy Linux avec le thème Catppuccin" width="100%" />
+<img src="assets/preview.png" alt="omayt v1.5.0 — Menu principal sur Omarchy Linux avec le thème Catppuccin" width="100%" />
 
-*Menu principal interactif d'`omayt v1.4.0` exécuté dans une fenêtre flottante sur Hyprland / Omarchy avec le thème Catppuccin, synchronisé automatiquement.*
+*Menu principal interactif d'`omayt v1.5.0` exécuté dans une fenêtre flottante sur Hyprland / Omarchy avec le thème Catppuccin, synchronisé automatiquement.*
 
 </div>
 
@@ -59,12 +59,12 @@ omayt --lang en            # force la langue de l'interface (en / pt / fr)
 
 > Les captures ont été réalisées avec la `v1.3.0` et l'interface en portugais ; depuis la `v1.4.0`, toute l'interface suit la langue choisie (English, Português ou Français).
 
-## 🆕 Nouveautés de la v1.4.0
+## 🆕 Nouveautés de la v1.5.0
 
-- **Interface entièrement en anglais :** libellés, modales, aperçus, bandeaux des lecteurs et `--help` suivent la langue choisie — y compris les vidéos en cache (`AO VIVO` → `LIVE`, `Sem título` → `Untitled`).
-- **Langue partout :** détection de la langue d'Omarchy, `--lang en|fr|pt`, `OMAYT_LANG` et `[e]` / `[p]` / `[r]` / `[l]` dans les Paramètres, propagée à `fzf`, `mpv` et `yt-dlp`.
-- **Recherche par chaîne :** `nom/` liste les vidéos d'une chaîne, `nom/sujet` cherche dedans, avec pagination +30.
-- **Filtres de recherche :** `Alt+F` (ou `--filter`) — Aujourd'hui, Cette semaine, Ce mois-ci, Cette année, Les plus vues, Courtes, Moyennes, Longues, En direct.
+- **Bibliothèque complète de téléchargements (`[6]`, `Ctrl+B`, `omayt -b` / `--library`) :** explorateur `fzf` interactif avec recherche en direct, aperçu HD de la jaquette (Sixel/Kitty respectant le format 16:9 vidéo et 1:1 musique), onglets (`Alt+T` : Tous / Vidéos / Musique), 5 modes de tri (`Alt+S`) et **Tout lire** (`Alt+P`, avec `n`/`b` suivant/précédent dans Cava).
+- **Métadonnées & jaquette intégrées (`Alt+D`) :** téléchargement en **MP4 (1080p H.264/VP9 avec `covr`, tags et chapitres)**, **MP3 (V0)** ou **M4A (AAC)** avec **jaquette carrée 1:1 automatique** et tags ID3/MP4 natifs.
+- **Réparation & édition de tags :** récupère/intègre les jaquettes et tags manquants sur les fichiers existants (`Alt+R`) et édite les tags (`Alt+E`) sans réencodage.
+- **Lecture locale Cava enrichie :** affiche titre, artiste/album, durée réelle et position dans la file (`[1/N]`).
 
 ---
 
@@ -111,7 +111,7 @@ Les clients de terminal traditionnels (`ytfzf` ou `mpv` seul) échouent souvent 
 - **Filtres de recherche (`Alt+F`) :** appuyez sur `Alt+F` (ou `Ctrl+O`) dans la TUI — ou `Tab` / `Alt+F` dans la fenêtre de recherche — pour filtrer par **Aujourd'hui**, **Cette semaine**, **Ce mois-ci**, **Cette année**, **Les plus vues**, **Courtes (< 3 min)**, **Moyennes (3–20 min)**, **Longues (> 20 min)** ou **En direct**.
 - **Pagination par 30 :** chaque recherche charge 30 résultats et permet d'en étendre **+30** à la demande (`Alt+M`, `Ctrl+E` ou en sélectionnant l'élément en fin de liste), en préservant l'ordre et la position du curseur.
 - **Lien direct / URL (`[5]`) :** accepte les URL complètes (`youtube.com/watch`, `youtu.be`, `shorts`, `live`, `embed`) ou les ID de 11 caractères, avec **détection automatique du presse-papiers** via `wl-paste` et un choix du lecteur (*Fenêtre MPV*, *Terminal Sixel/Kitty*, *Cava* ou *Téléchargement*).
-- **Téléchargements & bibliothèque hors ligne (`Alt+D` / `[6]`) :** télécharge les vidéos en **MP4 (1080p H.264/VP9)** ou l'audio seul en **MP3** dans `~/Videos/omayt/`, et lit les fichiers locaux directement depuis le menu.
+- **Téléchargements & bibliothèque hors ligne (`Alt+D` / `Ctrl+B` / `[6]`) :** télécharge les vidéos en **MP4 (1080p H.264/VP9)** ou l'audio en **MP3/M4A** avec jaquette, tags et chapitres intégrés dans `~/Videos/omayt/`, et permet de parcourir, réparer/éditer les métadonnées ou lire des playlists depuis la bibliothèque TUI.
 - **Paramètres & diagnostics (`[7]`) :** vérifie chaque dépendance système, affiche des échantillons de la palette Omarchy active, présente les statistiques du cache HD et de l'historique et permet d'appliquer des optimisations (`f`) ou de vider cache/recherches (`c` / `h`) en une seule touche.
 - **Migration automatique depuis `ytfzf` :** importe votre historique existant depuis `~/.cache/ytfzf/watch_hist` au premier lancement si l'historique d'`omayt` est encore vide.
 
@@ -185,6 +185,10 @@ omayt -t
 omayt -H
 omayt --history
 
+# Ouvre directement la bibliothèque de téléchargements (vidéos & musiques)
+omayt -b
+omayt --library
+
 # Applique les optimisations globales Anti-403, sans AV1 et VA-API à yt-dlp et mpv
 omayt --fix-ytdlp
 
@@ -238,8 +242,9 @@ OMAYT_LANG=pt omayt
 | **`Alt+B`** | Regarder dans le terminal en **blocs TrueColor** (`--vo=tct`) |
 | **`Alt+A`** | Lire **l'audio seul** avec le **visualiseur de spectre Cava 60 FPS** |
 | **`Alt+W`** | Forcer l'ouverture dans la **fenêtre MPV** *(utile en mode musique)* |
-| **`Alt+D`** | Télécharger la **vidéo (MP4)** ou **l'audio (MP3)** dans `~/Videos/omayt` |
+| **`Alt+D`** | Télécharger **vidéo (MP4)** ou **audio (MP3/M4A)** avec jaquette & tags dans `~/Videos/omayt` |
 | **`Alt+L`** | Copier le lien de la vidéo dans le presse-papiers (`wl-copy`) |
+| **`Ctrl+B`** | Ouvrir la **Bibliothèque de téléchargements** (vidéos & musiques) |
 | **`Ctrl+H`** | Ouvrir l'**Historique** des vidéos regardées |
 | **`Ctrl+F`** | Activer/désactiver un filtre local sur la liste en cours |
 | **`Esc` / `Ctrl+C`** | Retour au menu principal *(ou quitter)* |
@@ -262,10 +267,11 @@ OMAYT_LANG=pt omayt
 `omayt` ne télécharge pas les vidéos sur le disque en streaming ; seuls les métadonnées, l'historique et les vignettes en cache sont stockés localement :
 
 - **`~/.cache/omayt/thumbs_hd/`** : cache des vignettes `.jpg` et des versions `.sixel` pré-encodées.
+- **`~/.cache/omayt/library_covers/`** & **`library_meta_cache.json`** : cache des jaquettes extraites et des métadonnées de la bibliothèque locale.
 - **`~/.cache/omayt/videos_db.json`**, **`last_list.json`**, **`state.json`** : métadonnées des vidéos et état de la dernière session/recherche.
 - **`~/.config/omayt/watch_history.json`** : historique local des vidéos regardées (`Ctrl+H`).
 - **`~/.config/omayt/search_history.json`** : historique des recherches récentes affiché dans le menu principal.
-- **`~/Videos/omayt/`** : dossier de téléchargement MP4/MP3 (créé uniquement lors d'un téléchargement avec `Alt+D`).
+- **`~/Videos/omayt/`** : dossier de téléchargement MP4/MP3/M4A (créé uniquement lors d'un téléchargement avec `Alt+D`).
 
 Vous pouvez gérer et vider le cache ou l'historique depuis le menu **`[7] Paramètres & diagnostics`**, ou manuellement avec :
 

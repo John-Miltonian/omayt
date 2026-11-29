@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import cmath
 import concurrent.futures
+import datetime
 import fcntl
 import hashlib
 import json
@@ -42,7 +43,7 @@ if os.path.exists(YTDLP_BIN) and YTDLP_BIN not in sys.path:
     sys.path.insert(0, YTDLP_BIN)
 
 APP_NAME = "omayt"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 SEARCH_PAGE_SIZE = 30
 
 def _resolve_writable_dir(preferred: Path, fallback_name: str) -> Path:
@@ -235,6 +236,195 @@ def save_ui_lang(code: str) -> bool:
 
 EXTRACTOR_ARGS_CLI = "youtube:player_client=default,-tv_samsung"
 EXTRACTOR_ARGS_DICT = {"youtube": {"player_client": ["default", "-tv_samsung"]}}
+
+_YTDLP_I18N_PATCHED = False
+
+
+def _youtube_lang_config(lang: str | None = None) -> tuple[str, str, str]:
+    """Returns (hl, gl, Accept-Language) matching the active omayt UI language."""
+    code = _lang_code(lang or APP_LANG) or "en"
+    if code == "pt":
+        return ("pt", "BR", "pt-BR,pt;q=0.9,en-US;q=0.4,en;q=0.3")
+    if code == "fr":
+        return ("fr", "FR", "fr-FR,fr;q=0.9,en-US;q=0.4,en;q=0.3")
+    return ("en", "US", "en-US,en;q=0.9")
+
+
+def _youtube_extractor_args_dict(
+    include_lang: bool = True,
+    approximate_date: bool = True,
+) -> dict[str, Any]:
+    yt_args: dict[str, list[str]] = {"player_client": ["default", "-tv_samsung"]}
+    if include_lang:
+        hl, _gl, _accept = _youtube_lang_config()
+        yt_args["lang"] = [hl]
+    args: dict[str, Any] = {"youtube": yt_args}
+    if approximate_date:
+        args["youtubetab"] = {"approximate_date": [""]}
+    return args
+
+
+def _youtube_extractor_args_cli(
+    include_lang: bool = True,
+    approximate_date: bool = False,
+) -> list[str]:
+    hl, _gl, _accept = _youtube_lang_config()
+    yt_spec = f"youtube:player_client=default,-tv_samsung;lang={hl}" if include_lang else EXTRACTOR_ARGS_CLI
+    out = ["--extractor-args", yt_spec]
+    if approximate_date:
+        out.extend(["--extractor-args", "youtubetab:approximate_date"])
+    return out
+
+
+_MULTI_REL_TIME_RE = re.compile(
+    r"(?:(?:h[aá]|il\s+y\s+a)\s+)?"
+    r"(?P<num>\d+)\s*"
+    r"(?P<unit>"
+    r"segundos?|secondes?|seconds?|secs?|s|"
+    r"minutos?|minutes?|mins?|"
+    r"horas?|heures?|hours?|hrs?|h|"
+    r"dias?|jours?|days?|d|"
+    r"semanas?|semaines?|weeks?|wks?|w|"
+    r"meses|m[eê]s|mois|months?|mos?|"
+    r"anos?|ans?|years?|yrs?|y"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_multilingual_relative_time(
+    text: str,
+    now_dt: datetime.datetime | None = None,
+) -> datetime.datetime | None:
+    """Parses EN/PT/FR relative YouTube publish-time strings into a UTC datetime."""
+    if not text:
+        return None
+    low = text.strip().lower()
+    if not low:
+        return None
+    now = now_dt or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+    if re.search(r"\b(today|now|hoje|agora|aujourd['’]hui|maintenant)\b", low):
+        return now
+    if re.search(r"\b(yesterday|ontem|hier)\b", low):
+        return now - datetime.timedelta(days=1)
+
+    m = _MULTI_REL_TIME_RE.search(low)
+    if not m:
+        return None
+    num = int(m.group("num"))
+    u = m.group("unit").lower()
+    if u.startswith(("seg", "sec")) or u == "s":
+        return now - datetime.timedelta(seconds=num)
+    if u.startswith("min"):
+        return now - datetime.timedelta(minutes=num)
+    if u.startswith(("hor", "heu", "hou", "hr")) or u == "h":
+        return now - datetime.timedelta(hours=num)
+    if u.startswith(("dia", "jou", "day")) or u == "d":
+        return now - datetime.timedelta(days=num)
+    if u.startswith(("sem", "wee", "wk")) or u == "w":
+        return now - datetime.timedelta(weeks=num)
+    if u.startswith(("mes", "mês", "moi", "mon", "mo")):
+        return now - datetime.timedelta(days=num * 30)
+    if u.startswith(("ano", "an", "yea", "yr")) or u == "y":
+        return now - datetime.timedelta(days=num * 365)
+    return None
+
+
+def _parse_multilingual_count(text: str) -> int | None:
+    """Parses EN/PT/FR YouTube view counts (e.g. '15 mil', '1,2 mi', '1,5 Md', '1.2M')."""
+    if not text:
+        return None
+    low = text.strip().lower()
+    if not low:
+        return None
+    if any(z in low for z in ("no views", "nenhuma visualização", "sem visualizações", "aucune vue")):
+        return 0
+
+    # Match number with optional decimal/thousands separators and optional localized suffix
+    m = re.search(
+        r"(?P<num>\d+(?:[.,\s\u00a0\u202f]\d+)*)\s*"
+        r"(?P<suf>mil|mi|bi|md|m|k|b)?\b",
+        low,
+    )
+    if not m:
+        return None
+    raw_num = m.group("num").strip()
+    suf = (m.group("suf") or "").lower()
+    mult = {
+        "k": 1_000,
+        "mil": 1_000,
+        "m": 1_000_000,
+        "mi": 1_000_000,
+        "b": 1_000_000_000,
+        "bi": 1_000_000_000,
+        "md": 1_000_000_000,
+    }.get(suf, 1)
+
+    if mult > 1:
+        norm = raw_num.replace("\u00a0", "").replace("\u202f", "").replace(" ", "").replace(",", ".")
+        try:
+            return int(round(float(norm) * mult))
+        except ValueError:
+            return None
+
+    digits = re.sub(r"[^\d]", "", raw_num)
+    if digits.isdigit():
+        return int(digits)
+    return None
+
+
+def _install_ytdlp_i18n_patches() -> None:
+    """
+    Patches in-process yt-dlp YouTube extractor so that:
+    - Innertube requests enforce both `hl` and `gl` from APP_LANG (prioritizing base language)
+    - Localized PT/FR relative publish dates and view counts parse accurately.
+    """
+    global _YTDLP_I18N_PATCHED
+    if _YTDLP_I18N_PATCHED:
+        return
+    try:
+        from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor  # type: ignore
+
+        orig_extract_context = YoutubeBaseInfoExtractor._extract_context
+        orig_extract_rel = YoutubeBaseInfoExtractor.extract_relative_time
+        orig_get_count = YoutubeBaseInfoExtractor._get_count
+
+        def _patched_extract_context(self: Any, ytcfg: Any = None, default_client: str = "web") -> Any:
+            ctx = orig_extract_context(self, ytcfg, default_client)
+            if isinstance(ctx, dict):
+                client = ctx.get("client")
+                if isinstance(client, dict):
+                    hl, gl, _accept = _youtube_lang_config()
+                    client["hl"] = hl
+                    client["gl"] = gl
+            return ctx
+
+        @classmethod  # type: ignore[misc]
+        def _patched_extract_relative_time(cls: Any, relative_time_text: Any) -> Any:
+            if isinstance(relative_time_text, str):
+                parsed = _parse_multilingual_relative_time(relative_time_text)
+                if parsed is not None:
+                    return parsed
+            return orig_extract_rel.__func__(cls, relative_time_text)
+
+        def _patched_get_count(self: Any, data: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(data, dict):
+                txt = data.get("simpleText")
+                if not txt and isinstance(data.get("runs"), list):
+                    txt = "".join(str(r.get("text") or "") for r in data["runs"] if isinstance(r, dict))
+                if isinstance(txt, str) and txt.strip():
+                    parsed = _parse_multilingual_count(txt)
+                    if parsed is not None:
+                        return parsed
+            return orig_get_count(self, data, *args, **kwargs)
+
+        YoutubeBaseInfoExtractor._extract_context = _patched_extract_context
+        YoutubeBaseInfoExtractor.extract_relative_time = _patched_extract_relative_time
+        YoutubeBaseInfoExtractor._get_count = _patched_get_count
+        _YTDLP_I18N_PATCHED = True
+    except Exception:
+        pass
 
 
 # ============================================================================
@@ -694,7 +884,7 @@ def _get_terminal_cell_pixel_size() -> tuple[float, float]:
 def compute_optimal_thumb_px_width(preview_cols: int, preview_lines: int) -> int:
     cell_w, cell_h = _get_terminal_cell_pixel_size()
     avail_w = int(max(30, preview_cols - 2) * cell_w)
-    avail_h = int(max(12, preview_lines - 11) * cell_h)
+    avail_h = int(max(12, preview_lines - 12) * cell_h)
     max_w_from_h = int(avail_h * 16 / 9)
 
     px_w = min(avail_w, max_w_from_h)
@@ -869,7 +1059,7 @@ def render_thumbnail_to_stdout(
         return
 
     cols = max(30, min(preview_cols - 2, 110))
-    img_rows = max(10, min(preview_lines - 11, 28))
+    img_rows = max(10, min(preview_lines - 12, 28))
     px_width = compute_optimal_thumb_px_width(preview_cols, preview_lines)
     _cw, cell_h = _get_terminal_cell_pixel_size()
     max_px_h = int(max(120, img_rows * cell_h))
@@ -1130,15 +1320,18 @@ def _duration_to_seconds(value: Any) -> int | None:
 
 def _ytdlp_extract_flat(target: str, playlist_end: int | None = None) -> dict[str, Any]:
     """Extracts flat playlist/search info via yt_dlp module with CLI subprocess fallback."""
+    _hl, _gl, accept_lang = _youtube_lang_config()
     try:
         import yt_dlp  # type: ignore
 
+        _install_ytdlp_i18n_patches()
         ydl_opts: dict[str, Any] = {
             "extract_flat": "in_playlist",
             "skip_download": True,
             "quiet": True,
             "no_warnings": True,
-            "extractor_args": EXTRACTOR_ARGS_DICT,
+            "extractor_args": _youtube_extractor_args_dict(include_lang=True, approximate_date=True),
+            "http_headers": {"Accept-Language": accept_lang},
         }
         if playlist_end is not None and playlist_end > 0:
             ydl_opts["playlistend"] = int(playlist_end)
@@ -1149,8 +1342,9 @@ def _ytdlp_extract_flat(target: str, playlist_end: int | None = None) -> dict[st
     except Exception:
         cmd = [
             YTDLP_BIN,
-            "--extractor-args",
-            EXTRACTOR_ARGS_CLI,
+            *_youtube_extractor_args_cli(include_lang=True, approximate_date=True),
+            "--add-headers",
+            f"Accept-Language:{accept_lang}",
             "--flat-playlist",
             "-J",
             "--no-warnings",
@@ -1250,9 +1444,10 @@ def resolve_youtube_channel(channel_spec: str) -> dict[str, str] | None:
     search_term = spec.lstrip("@").strip()
     if not search_term:
         return None
+    hl, gl, _accept = _youtube_lang_config()
     search_url = (
         f"https://www.youtube.com/results?search_query="
-        f"{urllib.parse.quote_plus(search_term)}&sp=EgIQAg%3D%3D"
+        f"{urllib.parse.quote_plus(search_term)}&sp=EgIQAg%3D%3D&hl={hl}&gl={gl}"
     )
     info = _ytdlp_extract_flat(search_url, playlist_end=8)
     raw_entries = info.get("entries") or []
@@ -1394,6 +1589,89 @@ def localize_views(raw_views: Any, views_raw: Any = None) -> str:
     return txt
 
 
+def format_published_date(video: dict[str, Any], now_ts: float | None = None) -> str:
+    """Formats a video's upload/posting date with a localized relative age (EN/FR/PT)."""
+    now = float(now_ts if now_ts is not None else time.time())
+    rel_ts = video.get("release_ts") or video.get("release_timestamp")
+    if isinstance(rel_ts, (int, float)) and rel_ts > now + 60:
+        dt_str = time.strftime(
+            "%d/%m/%Y" if APP_LANG in ("fr", "pt") else "%Y-%m-%d",
+            time.localtime(float(rel_ts)),
+        )
+        return f"{tr('Scheduled:', 'Prévu :', 'Agendado:')} {dt_str}"
+
+    ts: float | None = None
+    date_only = False
+    raw_ts = video.get("upload_ts")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        ts = float(raw_ts)
+    else:
+        raw_date = str(video.get("upload_date") or "").strip()
+        digits = re.sub(r"\D", "", raw_date)
+        if len(digits) >= 8:
+            try:
+                y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+                dt_obj = datetime.datetime(y, m, d, 12, 0, 0, tzinfo=datetime.timezone.utc)
+                ts = dt_obj.timestamp()
+                date_only = True
+            except ValueError:
+                ts = None
+
+    if ts is not None:
+        dt_str = time.strftime(
+            "%d/%m/%Y" if APP_LANG in ("fr", "pt") else "%Y-%m-%d",
+            time.localtime(ts),
+        )
+        delta = max(0, int(now - ts))
+        days = delta // 86400
+        if days == 0:
+            hours = delta // 3600
+            if date_only or hours < 1:
+                rel = tr("today", "aujourd’hui", "hoje")
+            else:
+                rel = tr(
+                    f"{hours} hour ago" if hours == 1 else f"{hours} hours ago",
+                    f"il y a {hours} heure" if hours == 1 else f"il y a {hours} heures",
+                    f"há {hours} hora" if hours == 1 else f"há {hours} horas",
+                )
+        elif days == 1:
+            rel = tr("yesterday", "hier", "ontem")
+        elif days < 7:
+            rel = tr(
+                f"{days} days ago",
+                f"il y a {days} jours",
+                f"há {days} dias",
+            )
+        elif days < 30:
+            weeks = max(1, days // 7)
+            rel = tr(
+                f"{weeks} week ago" if weeks == 1 else f"{weeks} weeks ago",
+                f"il y a {weeks} semaine" if weeks == 1 else f"il y a {weeks} semaines",
+                f"há {weeks} semana" if weeks == 1 else f"há {weeks} semanas",
+            )
+        elif days < 365:
+            months = max(1, days // 30)
+            rel = tr(
+                f"{months} month ago" if months == 1 else f"{months} months ago",
+                f"il y a {months} mois",
+                f"há {months} mês" if months == 1 else f"há {months} meses",
+            )
+        else:
+            years = max(1, days // 365)
+            rel = tr(
+                f"{years} year ago" if years == 1 else f"{years} years ago",
+                f"il y a {years} an" if years == 1 else f"il y a {years} ans",
+                f"há {years} ano" if years == 1 else f"há {years} anos",
+            )
+        return f"{dt_str} ({rel})"
+
+    live_st = str(video.get("live_status") or "").lower()
+    dur_txt = str(video.get("duration") or "").strip().upper()
+    if live_st == "is_live" or (video.get("duration_raw") is None and dur_txt in ("LIVE", "DIRECT", "AO VIVO")):
+        return tr("Live now", "En direct", "Ao vivo agora")
+    return "—"
+
+
 def _apply_channel_local_filter(
     videos: list[dict[str, Any]],
     search_filter: str,
@@ -1491,6 +1769,7 @@ def search_youtube(
     channel_subquery = ""
     root_info: dict[str, Any] = {}
 
+    hl, gl, _accept = _youtube_lang_config()
     if channel_parsed is not None:
         channel_spec, channel_subquery = channel_parsed
         ch_info = resolve_youtube_channel(channel_spec)
@@ -1499,9 +1778,9 @@ def search_youtube(
             resolved_channel_title = ch_info.get("title") or channel_spec
             base_url = ch_info["url"].rstrip("/")
             if channel_subquery:
-                target_url = f"{base_url}/search?query={urllib.parse.quote_plus(channel_subquery)}"
+                target_url = f"{base_url}/search?query={urllib.parse.quote_plus(channel_subquery)}&hl={hl}&gl={gl}"
             else:
-                target_url = f"{base_url}/videos"
+                target_url = f"{base_url}/videos?hl={hl}&gl={gl}"
             # Over-fetch when filtering locally by duration/live or channel sub-search (playlists skipped)
             fetch_limit = max_results
             if flt in ("short", "medium", "long", "live"):
@@ -1522,7 +1801,7 @@ def search_youtube(
         if sp:
             search_url = (
                 f"https://www.youtube.com/results?search_query="
-                f"{urllib.parse.quote_plus(query)}&sp={sp}"
+                f"{urllib.parse.quote_plus(query)}&sp={sp}&hl={hl}&gl={gl}"
             )
             root_info = _ytdlp_extract_flat(search_url, playlist_end=max_results + 12)
             entries_raw = root_info.get("entries") or []
@@ -1572,6 +1851,15 @@ def search_youtube(
                 thumb_url = last_t["url"]
 
         desc = item.get("description") or ""
+        raw_ts = item.get("timestamp")
+        upload_ts = int(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else None
+        raw_rel_ts = item.get("release_timestamp")
+        release_ts = int(raw_rel_ts) if isinstance(raw_rel_ts, (int, float)) and raw_rel_ts > 0 else None
+        upload_date = str(item.get("upload_date") or "").strip()
+        if not upload_date and upload_ts is not None:
+            upload_date = time.strftime("%Y%m%d", time.gmtime(upload_ts))
+        live_status = str(item.get("live_status") or "").strip()
+
         video_obj = {
             "id": vid,
             "title": title,
@@ -1581,6 +1869,11 @@ def search_youtube(
             "duration_raw": dur_raw,
             "views": views_fmt,
             "views_raw": views_raw,
+            "upload_ts": upload_ts,
+            "release_ts": release_ts,
+            "upload_date": upload_date,
+            "live_status": live_status,
+            "search_lang": APP_LANG,
             "url": url,
             "thumb_url": thumb_url,
             "description": desc,
@@ -1893,8 +2186,6 @@ def render_preview_pane(item_id: str, current_query: str = "") -> None:
         print(f"   {c_yel}Enter{rst}    {tr('Watch video in', 'Regarder la vidéo dans', 'Assistir ao vídeo no')} {c_fg}mpv{rst} ({tr('Wayland Window', 'Fenêtre Wayland', 'Janela Wayland')} • {tr('VA-API GPU', 'GPU VA-API', 'GPU VA-API')})")
         print(f"   {c_yel}Alt+F{rst}    {tr('Change', 'Changer le', 'Alterar o')} {c_mag}{tr('YouTube search filter', 'filtre de recherche YouTube', 'filtro de busca do YouTube')}{rst} ({tr('date, views, duration, live', 'date, vues, durée, direct', 'data, views, duração, ao vivo')})")
         print(f"   {c_yel}Alt+M{rst}    {tr('Load', 'Charger', 'Carregar')} {c_cyn}+{SEARCH_PAGE_SIZE} {tr('more results', 'résultats de plus', 'resultados')}{rst} {tr('for this search (or', 'pour cette recherche (ou', 'para esta busca (ou')} {c_yel}Ctrl+E{rst})")
-        print(f"   {c_yel}Alt+I{rst}    {tr('Watch video', 'Regarder la vidéo', 'Assistir ao vídeo')} {c_grn}{tr('INSIDE the terminal', 'DANS le terminal', 'DENTRO do terminal')}{rst} ({tr('Sixel/Kitty pixels!', 'pixels Sixel/Kitty !', 'pixels Sixel/Kitty!')})")
-        print(f"   {c_yel}Alt+B{rst}    {tr('Watch video in terminal in', 'Regarder la vidéo dans le terminal en mode', 'Assistir ao vídeo no terminal em modo')} {c_cyn}{tr('TrueColor Blocks', 'blocs TrueColor', 'blocos TrueColor')}{rst}{tr(' mode (tct)', ' (tct)', ' (tct)')}")
         print(f"   {c_yel}Alt+A{rst}    {tr('Listen to', 'Écouter la', 'Ouvir')} {c_mag}{tr('Music with CAVA Visualizer', 'musique avec le visualiseur CAVA', 'música com o visualizador CAVA')}{rst} {tr('in the terminal!', 'dans le terminal !', 'no terminal!')}")
         print(f"   {c_yel}Alt+D{rst}    {tr('Download video (MP4) or audio (MP3/M4A) to', 'Télécharger la vidéo (MP4) ou l’audio (MP3/M4A) vers', 'Baixar o vídeo (MP4) ou o áudio (MP3/M4A) em')} {c_txt}~/Videos/omayt{rst}")
         print(f"   {c_yel}Alt+L{rst}    {tr('Copy the video link', 'Copier le lien de la vidéo', 'Copiar o link do vídeo')} ({c_txt}wl-copy{rst})")
@@ -1960,6 +2251,7 @@ def render_preview_pane(item_id: str, current_query: str = "") -> None:
         else localize_duration(video.get("duration", "—"), video.get("duration_raw"))
     )
     disp_views = localize_views(video.get("views", "—"), video.get("views_raw"))
+    disp_posted = format_published_date(video)
 
     print(f" {sep}")
     print(f" {c_acc}󰠃 {tr('Channel:', 'Chaîne :', 'Canal:')}{rst} {c_grn}{video.get('channel', '—')}{rst}")
@@ -1967,14 +2259,15 @@ def render_preview_pane(item_id: str, current_query: str = "") -> None:
         f" {c_acc}󰥔 {tr('Runtime:', 'Durée :', 'Duração:')}{rst} {c_yel}{disp_dur}{rst}   "
         f"{c_acc}󰈈 {tr('Views:', 'Vues :', 'Visualizações:')}{rst} {c_mag}{disp_views}{rst}"
     )
+    print(f" {c_acc}󰃭 {tr('Posted :', 'Publié :', 'Postado:')}{rst} {c_cyn}{disp_posted}{rst}")
     print(f" {c_acc}󰌷 {tr('Link   :', 'Lien   :', 'Link   :')}{rst} {c_mut}{video.get('url', '')}{rst}")
     print(f" {c_acc}🛡️ {tr('Player :', 'Lecteur :', 'Player :')}{rst} {c_grn}{tr('VA-API Hardware Decode • Anti-403 Active', 'Décodage VA-API • Anti-403 actif', 'Decodificação VA-API • Anti-403 ativo')}{rst}")
     print(f" {sep}")
     print(
         f" {c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} MPV  "
-        f"{c_grn}[Alt+I]{rst} {tr('Terminal Video', 'Vidéo terminal', 'Vídeo no terminal')}  "
         f"{c_mag}[Alt+A]{rst} 󰎆 {tr('Audio+Cava', 'Audio+Cava', 'Áudio+Cava')}  "
-        f"{c_cyn}[Alt+D]{rst} {tr('Download', 'Télécharger', 'Baixar')}"
+        f"{c_cyn}[Alt+D]{rst} {tr('Download', 'Télécharger', 'Baixar')}  "
+        f"{c_grn}[Alt+L]{rst} {tr('Copy link', 'Copier lien', 'Copiar link')}"
     )
 
 
@@ -2667,40 +2960,12 @@ def play_video(video_id: str, mode: str = "window") -> None:
         return
 
     no_av1_1080 = "bestvideo[height<=?1080][vcodec!^=av01]+bestaudio/best[vcodec!^=av01]/best"
-    no_av1_720 = "bestvideo[height<=?720][vcodec!^=av01]+bestaudio/best[height<=?720][vcodec!^=av01]/best[vcodec!^=av01]/best"
-
-    if mode == "inline-pixels":
-        is_kitty_or_ghostty = bool(
-            os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR")
-        )
-        if is_kitty_or_ghostty:
-            base_cmd.extend(["--vo=kitty", "--hwdec=vaapi-copy", f"--ytdl-format={no_av1_720}", "--profile=sw-fast", "--really-quiet"])
-            mode_label = tr(
-                "Inline Video in Terminal (Kitty Graphics Protocol • VA-API)",
-                "Vidéo dans le terminal (protocole graphique Kitty • VA-API)", 'Vídeo no terminal (protocolo gráfico Kitty • VA-API)',
-            )
-
-        else:
-            base_cmd.extend(["--vo=sixel", "--hwdec=vaapi-copy", f"--ytdl-format={no_av1_720}", "--profile=sw-fast", "--really-quiet"])
-            mode_label = tr(
-                "Inline Video in Terminal (Sixel Graphics - Foot • VA-API)",
-                "Vidéo dans le terminal (graphismes Sixel - Foot • VA-API)", 'Vídeo no terminal (gráficos Sixel - Foot • VA-API)',
-            )
-
-    elif mode == "inline-blocks":
-        base_cmd.extend(["--vo=tct", "--hwdec=vaapi-copy", f"--ytdl-format={no_av1_720}", "--profile=sw-fast", "--really-quiet"])
-        mode_label = tr(
-            "Video in Terminal (TrueColor Blocks TCT • VA-API)",
-            "Vidéo dans le terminal (blocs TrueColor TCT • VA-API)", 'Vídeo no terminal (blocos TrueColor TCT • VA-API)',
-        )
-
-    else:
-        base_cmd.extend(["--hwdec=vaapi,vaapi-copy", f"--ytdl-format={no_av1_1080}"])
-        mode_label = tr(
-            "MPV Window (Wayland • VA-API Hardware Acceleration)",
-            "Fenêtre MPV (Wayland • accélération matérielle VA-API)", 'Janela MPV (Wayland • aceleração de hardware VA-API)',
-        )
-
+    base_cmd.extend(["--hwdec=vaapi,vaapi-copy", f"--ytdl-format={no_av1_1080}"])
+    mode_label = tr(
+        "MPV Window (Wayland • VA-API Hardware Acceleration)",
+        "Fenêtre MPV (Wayland • accélération matérielle VA-API)",
+        "Janela MPV (Wayland • aceleração de hardware VA-API)",
+    )
 
     base_cmd.append(url)
 
@@ -2708,18 +2973,12 @@ def play_video(video_id: str, mode: str = "window") -> None:
     print(f"\n  {c_acc}󰗃 omayt{rst} • {c_grn}{mode_label}{rst}")
     print(f"  {c_yel}▶{rst} {title}")
     print(f"  {c_mut}🛡️ {tr('GPU Decode: VA-API (Intel Iris Xe) | Anti-AdBlock: default,-tv_samsung', 'Décodage GPU : VA-API (Intel Iris Xe) | Anti-AdBlock : default,-tv_samsung', 'Decodificação GPU: VA-API (Intel Iris Xe) | Anti-AdBlock: default,-tv_samsung')}{rst}")
-    if mode.startswith("inline"):
-        tip = tr(
-            "💡 Tip: Press 'q' to stop the video and return to the TUI, 'space' to pause, ←/→ to seek.",
-            "💡 Astuce : appuyez sur 'q' pour arrêter la vidéo et revenir à la TUI, 'espace' pour mettre en pause, ←/→ pour avancer.", "💡 Dica: pressione 'q' para parar o vídeo e voltar à TUI, 'espaço' para pausar, ←/→ para avançar.",
-        )
-        print(f"  {c_mut}{tip}{rst}\n")
-    else:
-        tip = tr(
-            "💡 Tip: Close the mpv window (or press 'q') to return to the omayt TUI.",
-            "💡 Astuce : fermez la fenêtre mpv (ou appuyez sur 'q') pour revenir à la TUI omayt.", "💡 Dica: feche a janela do mpv (ou pressione 'q') para voltar à TUI do omayt.",
-        )
-        print(f"  {c_mut}{tip}{rst}\n")
+    tip = tr(
+        "💡 Tip: Close the mpv window (or press 'q') to return to the omayt TUI.",
+        "💡 Astuce : fermez la fenêtre mpv (ou appuyez sur 'q') pour revenir à la TUI omayt.",
+        "💡 Dica: feche a janela do mpv (ou pressione 'q') para voltar à TUI do omayt.",
+    )
+    print(f"  {c_mut}{tip}{rst}\n")
 
     start_ts = time.time()
     proc_env = _subproc_env()
@@ -2777,10 +3036,12 @@ def download_video(video_id: str) -> None:
     os.close(rec_fd)
     rec_path = Path(rec_name)
 
+    _hl, _gl, accept_lang = _youtube_lang_config()
     cmd = [
         YTDLP_BIN,
-        "--extractor-args",
-        EXTRACTOR_ARGS_CLI,
+        *_youtube_extractor_args_cli(include_lang=True, approximate_date=False),
+        "--add-headers",
+        f"Accept-Language:{accept_lang}",
         "-P",
         str(DOWNLOAD_DIR),
         "-o",
@@ -2976,45 +3237,14 @@ def play_direct_target(
         return cava_player.exit_reason
 
     no_av1_1080 = "bestvideo[height<=?1080][vcodec!^=av01]+bestaudio/best[vcodec!^=av01]/best"
-    no_av1_720 = "bestvideo[height<=?720][vcodec!^=av01]+bestaudio/best[height<=?720][vcodec!^=av01]/best[vcodec!^=av01]/best"
-
-    if mode == "inline-pixels":
-        is_kitty_or_ghostty = bool(
-            os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR")
-        )
-        if is_kitty_or_ghostty:
-            base_cmd.extend(["--vo=kitty", "--hwdec=vaapi-copy", "--profile=sw-fast", "--really-quiet"])
-            mode_label = tr(
-                "Inline Video in Terminal (Kitty Graphics Protocol • VA-API)",
-                "Vidéo dans le terminal (protocole graphique Kitty • VA-API)", 'Vídeo no terminal (protocolo gráfico Kitty • VA-API)',
-            )
-
-        else:
-            base_cmd.extend(["--vo=sixel", "--hwdec=vaapi-copy", "--profile=sw-fast", "--really-quiet"])
-            mode_label = tr(
-                "Inline Video in Terminal (Sixel Graphics - Foot • VA-API)",
-                "Vidéo dans le terminal (graphismes Sixel - Foot • VA-API)", 'Vídeo no terminal (gráficos Sixel - Foot • VA-API)',
-            )
-
-        if not is_local:
-            base_cmd.append(f"--ytdl-format={no_av1_720}")
-    elif mode == "inline-blocks":
-        base_cmd.extend(["--vo=tct", "--hwdec=vaapi-copy", "--profile=sw-fast", "--really-quiet"])
-        if not is_local:
-            base_cmd.append(f"--ytdl-format={no_av1_720}")
-        mode_label = tr(
-            "Video in Terminal (TrueColor Blocks TCT • VA-API)",
-            "Vidéo dans le terminal (blocs TrueColor TCT • VA-API)", 'Vídeo no terminal (blocos TrueColor TCT • VA-API)',
-        )
-
-    else:
-        base_cmd.append("--hwdec=vaapi,vaapi-copy")
-        if not is_local:
-            base_cmd.append(f"--ytdl-format={no_av1_1080}")
-        mode_label = tr(
-            "MPV Window (Wayland • VA-API Hardware Acceleration)",
-            "Fenêtre MPV (Wayland • accélération matérielle VA-API)", 'Janela MPV (Wayland • aceleração de hardware VA-API)',
-        )
+    base_cmd.append("--hwdec=vaapi,vaapi-copy")
+    if not is_local:
+        base_cmd.append(f"--ytdl-format={no_av1_1080}")
+    mode_label = tr(
+        "MPV Window (Wayland • VA-API Hardware Acceleration)",
+        "Fenêtre MPV (Wayland • accélération matérielle VA-API)",
+        "Janela MPV (Wayland • aceleração de hardware VA-API)",
+    )
 
     base_cmd.append(target)
 
@@ -4089,7 +4319,7 @@ def render_library_preview_pane(item_key: str) -> None:
     print(
         f" {c_yel}[Enter]{rst} {tr('Play', 'Lire', 'Tocar')}  "
         f"{c_mag}[Alt+A]{rst} Cava  "
-        f"{c_cyn}[Alt+I]{rst} Terminal  "
+        f"{c_cyn}[Alt+W]{rst} MPV  "
         f"{c_grn}[Alt+R]{rst} {tr('Metadata', 'Métadonnées', 'Metadados')}  "
         f"{c_yel}[Alt+E]{rst} {tr('Edit', 'Éditer', 'Editar')}"
     )
@@ -4304,7 +4534,7 @@ def run_library_tui(from_menu: bool = False, initial_filter: str = "all") -> int
         esc_hint = f" │ Esc:{tr('Menu', 'Menu', 'Menu')}" if from_menu else f" │ Esc:{tr('Quit', 'Quitter', 'Sair')}"
         header_bar = (
             f"Enter:{tr('Play', 'Lire', 'Tocar')} │ "
-            f"Alt-A:󰎆 Cava │ Alt-I:{tr('Terminal', 'Terminal', 'Terminal')} │ "
+            f"Alt-A:󰎆 Cava │ Alt-W:MPV │ "
             f"Alt-P:{tr('Play All', 'Tout lire', 'Tocar tudo')} │ "
             f"Alt-T:{tr('Tab', 'Onglet', 'Aba')} │ "
             f"Alt-S:{sort_names[sort_mode]} │ "
@@ -4332,8 +4562,6 @@ def run_library_tui(from_menu: bool = False, initial_filter: str = "all") -> int
             f"--bind=load:{load_pos}",
             "--bind=enter:print(play)+accept",
             "--bind=alt-a:print(audio)+accept",
-            "--bind=alt-i:print(inline-pixels)+accept",
-            "--bind=alt-b:print(inline-blocks)+accept",
             "--bind=alt-w:print(window)+accept",
             "--bind=alt-p:print(play-all)+accept",
             "--bind=alt-t:print(tab)+accept",
@@ -4397,7 +4625,7 @@ def run_library_tui(from_menu: bool = False, initial_filter: str = "all") -> int
         if action == "play":
             mode = "audio" if chosen_entry["media_type"] == "audio" else "window"
             play_direct_target(str(p), str(chosen_entry["title"]), mode=mode, is_local=True, meta=chosen_entry)
-        elif action in ("audio", "inline-pixels", "inline-blocks", "window"):
+        elif action in ("audio", "window"):
             play_direct_target(str(p), str(chosen_entry["title"]), mode=action, is_local=True, meta=chosen_entry)
         elif action == "play-all":
             _play_local_playlist(entries, start_idx=chosen_idx, audio_only=(media_filter == "audio"))
@@ -5240,11 +5468,9 @@ class OmarchyMainMenu:
         url = clip if extract_youtube_id(clip) else ""
         clip_detected = bool(url)
         modes = [
-            ("window", "1", "󰕧", tr("MPV Window (Wayland • VA-API)", "Fenêtre MPV (Wayland • VA-API)", 'Janela MPV (Wayland • VA-API)'), "accent"),
-            ("inline-pixels", "2", "󰥶", tr("Video in Terminal (Sixel / Kitty)", "Vidéo dans le terminal (Sixel / Kitty)", 'Vídeo no terminal (Sixel / Kitty)'), "cyan"),
-            ("inline-blocks", "3", "󰍹", tr("TrueColor Blocks in Terminal (TCT)", "Blocs TrueColor dans le terminal (TCT)", 'Blocos TrueColor no terminal (TCT)'), "green"),
-            ("audio", "4", "󰎆", tr("Audio Only + Cava Visualizer", "Audio seul + visualiseur Cava", 'Somente áudio + visualizador Cava'), "magenta"),
-            ("download", "5", "󰇚", tr("Download Video (MP4) or Audio (MP3)", "Télécharger la vidéo (MP4) ou l’audio (MP3)", 'Baixar vídeo (MP4) ou áudio (MP3)'), "yellow"),
+            ("window", "1", "󰕧", tr("MPV Window (Wayland • VA-API)", "Fenêtre MPV (Wayland • VA-API)", "Janela MPV (Wayland • VA-API)"), "accent"),
+            ("audio", "2", "󰎆", tr("Audio Only + Cava Visualizer", "Audio seul + visualiseur Cava", "Somente áudio + visualizador Cava"), "magenta"),
+            ("download", "3", "󰇚", tr("Download Video (MP4) or Audio (MP3/M4A)", "Télécharger vidéo (MP4) ou audio (MP3/M4A)", "Baixar vídeo (MP4) ou áudio (MP3/M4A)"), "yellow"),
         ]
         mode_idx = 0
         focus = "url"  # "url" or "mode"
@@ -5488,7 +5714,6 @@ class OmarchyMainMenu:
                 hint = (
                     f" {c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {c_mut}{tr('Play', 'Lire', 'Reproduzir')}{rst}  "
                     f"{c_mag}[a]{rst} {c_mut}Cava{rst}  "
-                    f"{c_acc}[i]{rst} {c_mut}{tr('Terminal', 'Terminal', 'Terminal')}{rst}  "
                     f"{c_yel}[s]{rst} {c_mut}{sort_names[sort_mode]}{rst}  "
                     f"{c_red}[d]{rst} {c_mut}{tr('Delete', 'Suppr.', 'Excluir')}{rst}  "
                     f"{c_red}{tr('[q/Esc]', '[q/Échap]', '[q/Esc]')}{rst} {c_mut}{tr('Back', 'Retour', 'Voltar')}{rst}"
@@ -5545,8 +5770,6 @@ class OmarchyMainMenu:
                 return (chosen, mode)
             elif key in ("a", "A"):
                 return (entries[sel]["path"], "audio")
-            elif key in ("i", "I"):
-                return (entries[sel]["path"], "inline-pixels")
             elif key in ("s", "S"):
                 keep = entries[sel]["path"]
                 sort_mode = (sort_mode + 1) % 3
@@ -6190,7 +6413,6 @@ def run_tui(
         esc_hint = f" │ Esc:{tr('Menu', 'Menu', 'Menu')}" if from_menu else ""
         header_bar = (
             f"{enter_hint} │ Ctrl-S:{tr('Search', 'Chercher', 'Buscar')}{filter_hint}{more_hint} │ "
-            f"Alt-I:{tr('Terminal', 'Terminal', 'Terminal')} │ "
             f"Alt-A:󰎆 Cava │ Alt-D:{tr('Download', 'Téléch.', 'Baixar')} │ "
             f"Ctrl-B:{tr('Library', 'Biblio.', 'Biblioteca')} │ "
             f"Ctrl-H:{tr('History', 'Histo.', 'Histórico')}{esc_hint}"
@@ -6237,9 +6459,6 @@ def run_tui(
             "--bind=ctrl-e:print(more)+accept",
             "--bind=ctrl-h:print(history)+accept",
             "--bind=ctrl-b:print(library)+accept",
-            "--bind=alt-i:print(alt-i)+accept",
-            "--bind=ctrl-t:print(ctrl-t)+accept",
-            "--bind=alt-b:print(alt-b)+accept",
             "--bind=alt-a:print(alt-a)+accept",
             "--bind=alt-w:print(alt-w)+accept",
             "--bind=alt-d:print(alt-d)+accept",
@@ -6398,11 +6617,7 @@ def run_tui(
                 )
             continue
 
-        if action in ("alt-i", "ctrl-t"):
-            play_video(video_id, mode="inline-pixels")
-        elif action == "alt-b":
-            play_video(video_id, mode="inline-blocks")
-        elif action == "alt-a":
+        if action == "alt-a":
             play_video(video_id, mode="audio")
         elif action == "alt-w":
             play_video(video_id, mode="window")
@@ -6518,18 +6733,6 @@ def print_help() -> None:
             "Load 30 more results for the current search (30 at a time)",
             "Charger 30 résultats de plus pour la recherche en cours (30 par 30)",
             "Carregar mais 30 resultados para a busca atual (30 por vez)",
-        ),
-        row(
-            ("Alt+I  (or Ctrl+T)", "Alt+I  (ou Ctrl+T)", "Alt+I  (ou Ctrl+T)"),
-            "Watch video INSIDE the terminal itself (Sixel in Foot / Kitty)",
-            "Regarder la vidéo DANS le terminal (Sixel dans Foot / Kitty)",
-            "Assistir ao vídeo DENTRO do terminal (Sixel no Foot / Kitty)",
-        ),
-        row(
-            ("Alt+B", "Alt+B", "Alt+B"),
-            "Watch video in the terminal in TrueColor blocks mode (--vo=tct)",
-            "Regarder la vidéo dans le terminal en mode blocs TrueColor (--vo=tct)",
-            "Assistir ao vídeo no terminal em modo blocos TrueColor (--vo=tct)",
         ),
         row(
             ("Alt+A", "Alt+A", "Alt+A"),

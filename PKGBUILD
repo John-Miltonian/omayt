@@ -13,7 +13,7 @@ optdepends=(
   'libnotify: desktop notifications when copying links'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/sabb4th/omayt/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('44c39501b9e02cea1ad7e818237ff356f745ea4fe55dbc7f691389b2fa8443a1')
+sha256sums=('4ef298292d64a44f2ee23b05b51f742809891066731e2570e335ad1b4679d12e')
 
 package() {
   cd "$srcdir/$pkgname-$pkgver"

@@ -250,6 +250,17 @@ def _youtube_lang_config(lang: str | None = None) -> tuple[str, str, str]:
     return ("en", "US", "en-US,en;q=0.9")
 
 
+def _browser_cookie_options() -> dict[str, Any]:
+    """Use Chrome's local session; OMAYT_BROWSER=none disables authentication."""
+    browser = os.environ.get("OMAYT_BROWSER", "chrome").strip().lower()
+    return {} if browser in ("", "none") else {"cookiesfrombrowser": (browser,)}
+
+
+def _browser_cookie_args() -> list[str]:
+    options = _browser_cookie_options()
+    return ["--cookies-from-browser", options["cookiesfrombrowser"][0]] if options else []
+
+
 def _youtube_extractor_args_dict(
     include_lang: bool = True,
     approximate_date: bool = True,
@@ -709,7 +720,7 @@ def run_ytdl_hook_wrapper(args: list[str]) -> int:
     - If YouTube requires an ad wait (`available_at`), waits with a
       countdown bar in the terminal before returning the JSON to mpv.
     """
-    cmd = [YTDLP_BIN]
+    cmd = [YTDLP_BIN, *_browser_cookie_args()]
     if "--version" not in args:
         cmd.extend(["--extractor-args", EXTRACTOR_ARGS_CLI, "-S", "vcodec:h264,vp9"])
     cmd.extend(args)
@@ -1326,6 +1337,7 @@ def _ytdlp_extract_flat(target: str, playlist_end: int | None = None) -> dict[st
 
         _install_ytdlp_i18n_patches()
         ydl_opts: dict[str, Any] = {
+            **_browser_cookie_options(),
             "extract_flat": "in_playlist",
             "skip_download": True,
             "quiet": True,
@@ -1342,6 +1354,7 @@ def _ytdlp_extract_flat(target: str, playlist_end: int | None = None) -> dict[st
     except Exception:
         cmd = [
             YTDLP_BIN,
+            *_browser_cookie_args(),
             *_youtube_extractor_args_cli(include_lang=True, approximate_date=True),
             "--add-headers",
             f"Accept-Language:{accept_lang}",
@@ -3039,6 +3052,7 @@ def download_video(video_id: str) -> None:
     _hl, _gl, accept_lang = _youtube_lang_config()
     cmd = [
         YTDLP_BIN,
+        *_browser_cookie_args(),
         *_youtube_extractor_args_cli(include_lang=True, approximate_date=False),
         "--add-headers",
         f"Accept-Language:{accept_lang}",
@@ -4009,6 +4023,7 @@ def _fetch_ytdlp_single_info(target: str) -> dict[str, Any]:
     """Fetches full video/track metadata JSON via yt-dlp without downloading."""
     cmd = [
         YTDLP_BIN,
+        *_browser_cookie_args(),
         "--extractor-args", EXTRACTOR_ARGS_CLI,
         "--dump-single-json",
         "--no-warnings",
@@ -6048,7 +6063,6 @@ class OmarchyMainMenu:
 
     def run(self) -> int:
         ensure_dirs()
-        ensure_global_ytdlp_fix()
 
         while True:
             items = self._build_menu_items()
@@ -6275,7 +6289,6 @@ def run_tui(
     initial_filter: str = "all",
 ) -> int:
     ensure_dirs()
-    ensure_global_ytdlp_fix()
 
     if not shutil.which("fzf"):
         sys.stderr.write(tr("Error: 'fzf' is not installed.\n", "Erreur : 'fzf' n’est pas installé.\n", "Erro: 'fzf' não está instalado.\n"))

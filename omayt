@@ -253,12 +253,20 @@ def _youtube_lang_config(lang: str | None = None) -> tuple[str, str, str]:
 def _browser_cookie_options() -> dict[str, Any]:
     """Use Chrome's local session; OMAYT_BROWSER=none disables authentication."""
     browser = os.environ.get("OMAYT_BROWSER", "chrome").strip().lower()
-    return {} if browser in ("", "none") else {"cookiesfrombrowser": (browser,)}
+    if browser in ("", "none"):
+        return {}
+    # Chrome explicitly uses libsecret on this Omarchy installation. Hyprland's
+    # desktop name otherwise makes yt-dlp incorrectly select basictext.
+    keyring = os.environ.get("OMAYT_KEYRING", "gnomekeyring" if browser == "chrome" else "")
+    return {"cookiesfrombrowser": (browser, None, keyring.upper() or None, None)}
 
 
 def _browser_cookie_args() -> list[str]:
     options = _browser_cookie_options()
-    return ["--cookies-from-browser", options["cookiesfrombrowser"][0]] if options else []
+    if not options:
+        return []
+    browser, _, keyring, _ = options["cookiesfrombrowser"]
+    return ["--cookies-from-browser", browser + (f"+{keyring.lower()}" if keyring else "")]
 
 
 def _youtube_extractor_args_dict(
@@ -4932,6 +4940,15 @@ class OmarchyMainMenu:
                 ),
             },
             {
+                "id": "subscriptions",
+                "key": "8",
+                "icon": "󰗃",
+                "color": "red",
+                "label": tr("Subscriptions", "Abonnements", "Inscrições"),
+                "badge": "YouTube",
+                "desc": tr("Recent uploads from your subscribed channels", "Vidéos récentes de vos abonnements", "Vídeos recentes dos canais inscritos"),
+            },
+            {
                 "id": "divider",
             },
             {
@@ -5200,7 +5217,7 @@ class OmarchyMainMenu:
             f"{c_yel}[↑/↓ j/k]{rst} {c_mut}{leg_nav}{rst}   "
             f"{c_yel}{tr('[Enter]', '[Entrée]', '[Enter]')}{rst} {c_mut}{leg_open}{rst}   "
             f"{c_yel}[/]{rst} {c_mut}{leg_search}{rst}   "
-            f"{c_yel}[1-7]{rst} {c_mut}{leg_short}{rst}   "
+            f"{c_yel}[1-8]{rst} {c_mut}{leg_short}{rst}   "
             f"{c_red}{tr('[q/Esc]', '[q/Échap]', '[q/Esc]')}{rst} {c_mut}{leg_quit}{rst}"
         )
         if visible_len(legend) > cols - 2:
@@ -6194,6 +6211,8 @@ class OmarchyMainMenu:
                 run_tui(from_menu=True)
             elif action_id == "history":
                 run_tui(start_in_history=True, from_menu=True)
+            elif action_id == "subscriptions":
+                run_subscriptions_tui()
             elif action_id == "music_go":
                 q_str, q_flt = payload
                 run_tui(initial_query=str(q_str), initial_filter=str(q_flt), default_mode="audio", from_menu=True)
@@ -6221,6 +6240,141 @@ class OmarchyMainMenu:
                     is_local=True,
                     meta=meta,
                 )
+
+
+class SubscriptionsError(RuntimeError):
+    """An actionable failure loading the authenticated subscriptions feed."""
+
+
+def _subscription_rows(info: dict[str, Any]) -> list[dict[str, Any]]:
+    videos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    def clean(value: Any) -> str:
+        return ''.join(c if c.isprintable() else ' ' for c in str(value or ''))
+    for item in info.get('entries') or []:
+        if not isinstance(item, dict):
+            continue
+        vid = item.get('id')
+        if not isinstance(vid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', vid) or vid in seen:
+            continue
+        seen.add(vid)
+        videos.append({
+            'id': vid,
+            'title': clean(item.get('title') or 'Untitled'),
+            'channel': clean(item.get('channel') or item.get('uploader') or 'YouTube'),
+            'duration': format_duration(item.get('duration')),
+            'duration_raw': _duration_to_seconds(item.get('duration')),
+            'views': format_views(item.get('view_count')),
+            'views_raw': item.get('view_count'),
+            'url': f'https://www.youtube.com/watch?v={vid}',
+            'thumb_url': f'https://i.ytimg.com/vi/{vid}/maxresdefault.jpg',
+            'description': clean(item.get('description')),
+        })
+    return videos
+
+
+def fetch_subscriptions(limit: int = SEARCH_PAGE_SIZE) -> list[dict[str, Any]]:
+    if not _browser_cookie_args():
+        raise SubscriptionsError('Subscriptions require browser cookies. Unset OMAYT_BROWSER=none and sign into YouTube in Chrome.')
+    cmd = [YTDLP_BIN, *_browser_cookie_args(),
+           *_youtube_extractor_args_cli(include_lang=False),
+           '--flat-playlist', '--dump-single-json', '--playlist-end', str(limit),
+           '--socket-timeout', '20', '--retries', '1',
+           'https://www.youtube.com/feed/subscriptions']
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, env=_subproc_env())
+    except subprocess.TimeoutExpired as exc:
+        raise SubscriptionsError('YouTube did not respond within 90 seconds. Try refreshing later.') from exc
+    except OSError as exc:
+        raise SubscriptionsError('Could not start yt-dlp. Check that it is installed.') from exc
+    error = proc.stderr.lower()
+    # Cookie decryption may emit warnings and still return a partial result.
+    if any(s in error for s in ('cannot decrypt', 'failed to decrypt', 'secretstorage', 'failed to read from keyring')):
+        raise SubscriptionsError('Chrome cookies could not be decrypted. Install python-secretstorage and unlock GNOME Keyring, then retry.')
+    if proc.returncode:
+        if any(s in error for s in ('sign in', 'login', 'logged in', 'cookies')):
+            raise SubscriptionsError('YouTube did not accept the browser session. Sign into YouTube in the selected Chrome profile, then retry.')
+        raise SubscriptionsError('Could not load subscriptions. Check your connection and update yt-dlp if YouTube has changed.')
+    try:
+        info = json.loads(proc.stdout)
+        if not isinstance(info, dict) or not isinstance(info.get('entries'), list):
+            raise ValueError('invalid feed')
+        videos = _subscription_rows(info)
+    except (ValueError, TypeError) as exc:
+        raise SubscriptionsError('yt-dlp returned an invalid subscriptions feed. Try updating yt-dlp.') from exc
+    db = load_json_file(VIDEOS_DB_FILE, {})
+    db.update({v['id']: v for v in videos})
+    save_json_file(VIDEOS_DB_FILE, db)
+    return videos
+
+
+def run_subscriptions_tui() -> int:
+    """Browse the authenticated upload feed without changing the search session."""
+    if not shutil.which('fzf'):
+        print('Subscriptions requires fzf.')
+        return 1
+    limit = SEARCH_PAGE_SIZE
+    videos: list[dict[str, Any]] = []
+    refresh = True
+    notice = ''
+    script = shlex.quote(str(Path(__file__).resolve()))
+    while True:
+        if refresh:
+            print(f'Loading subscriptions (up to {limit} videos)...', flush=True)
+            try:
+                loaded = fetch_subscriptions(limit)
+            except SubscriptionsError as exc:
+                print(f'Subscriptions: {exc}')
+                if not videos:
+                    try:
+                        input('Press Enter to return...')
+                    except (EOFError, KeyboardInterrupt):
+                        pass
+                    return 1
+                notice = 'Refresh failed; showing the previously loaded feed.'
+            else:
+                notice = 'No more videos loaded.' if videos and len(loaded) <= len(videos) else ''
+                videos = loaded
+                prefetch_thumbnails_async([v['id'] for v in videos])
+            refresh = False
+        if not videos:
+            print('Your subscriptions feed is empty. Check the selected Chrome profile if you expected videos.')
+            try:
+                input('Press Enter to return...')
+            except (EOFError, KeyboardInterrupt):
+                pass
+            return 0
+        # Reuse the existing thumbnail preview and player, but omit search rows.
+        rows = '\n'.join(format_tui_rows(videos).splitlines()[1:])
+        env = _subproc_env()
+        env['SHELL'] = '/bin/sh'
+        proc = subprocess.run([
+            'fzf', '--ansi', '--layout=reverse', '--height=100%', '--border=rounded',
+            '--border-label= YouTube Subscriptions ', '--delimiter=\t', '--with-nth=2..',
+            '--prompt=Filter subscriptions > ',
+            '--header=Enter:Play | Alt-A:Audio | Alt-D:Download | Alt-L:Copy link | Ctrl-R:Refresh | Alt-M:Load more | Esc:Back' + (f' | {notice}' if notice else ''),
+            '--expect=enter,alt-a,alt-d,alt-l,ctrl-r,alt-m',
+            f'--preview=python3 {script} --internal-preview {{1}}',
+            '--preview-window=right:55%:wrap', THEME.fzf_color_arg(),
+        ], input=rows, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            return 0
+        selected = proc.stdout.splitlines()
+        action = selected[0] if selected else ''
+        if action in ('ctrl-r', 'alt-m'):
+            if action == 'alt-m':
+                limit += SEARCH_PAGE_SIZE
+            refresh = True
+            continue
+        vid = selected[1].split('\t', 1)[0] if len(selected) > 1 else ''
+        if vid not in {v['id'] for v in videos}:
+            continue
+        if action == 'alt-d':
+            download_video(vid)
+        elif action == 'alt-l':
+            copy_link(vid)
+        else:
+            play_video(vid, mode='audio' if action == 'alt-a' else 'window')
 
 
 def run_main_menu() -> int:
@@ -6698,6 +6852,12 @@ def print_help() -> None:
             "Lista vídeos de um canal específico (ex.: omayt raimundo/)",
         ),
         row(
+            ("omayt --subscriptions", "omayt --subscriptions", "omayt --subscriptions"),
+            "Browse recent uploads from subscribed YouTube channels (Chrome login)",
+            "Parcourir les vidéos récentes des abonnements YouTube (session Chrome)",
+            "Ver vídeos recentes das inscrições do YouTube (sessão Chrome)",
+        ),
+        row(
             ("omayt -H / --history", "omayt -H / --history", "omayt -H / --history"),
             "Opens the TUI directly in the watched video History",
             "Ouvre directement la TUI dans l’historique des vidéos vues",
@@ -6841,6 +7001,9 @@ def main(argv: list[str]) -> int:
     if cmd in ("-t", "--no-menu"):
         rest = " ".join(argv[1:]).strip()
         return run_tui(initial_query=rest)
+
+    if cmd == "--subscriptions":
+        return run_subscriptions_tui()
 
     if cmd in ("-H", "--history"):
         return run_tui(start_in_history=True)

@@ -18,6 +18,14 @@ with patch.dict(os.environ, {'XDG_CONFIG_HOME': scratch.name + '/config',
 
 
 class SubscriptionsTests(unittest.TestCase):
+    def setUp(self):
+        for p in Path(scratch.name).rglob('*.json'):
+            p.unlink()
+
+    @staticmethod
+    def fzf_action(action, vid='abcdefghijk', query=''):
+        return subprocess.CompletedProcess([], 0, f'{query}\n{action}\n{vid}\tTest\n', '')
+
     def test_cookie_options_match_cli(self):
         from yt_dlp import parse_options
         with patch.dict(os.environ, {'OMAYT_BROWSER': 'chrome', 'OMAYT_KEYRING': 'gnomekeyring'}):
@@ -80,17 +88,111 @@ class SubscriptionsTests(unittest.TestCase):
             run.assert_called_once()
 
     def test_browser_refresh_load_more_and_playback(self):
-        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
-        actions = [subprocess.CompletedProcess([], 0, key + '\nabcdefghijk\tTest\n', '')
-                   for key in ('alt-m', 'ctrl-r', 'alt-a')]
+        videos = app._subscription_rows({'entries': [
+            {'id': f'{i:011d}', 'title': f'Test {i}'} for i in range(30)]})
+        vid = videos[0]['id']
+        actions = [self.fzf_action(key, vid) for key in ('more', 'refresh', 'alt-a')]
         actions.append(subprocess.CompletedProcess([], 130, '', ''))
-        with patch.object(app, 'fetch_subscriptions', return_value=video) as fetch, \
-             patch.object(app.subprocess, 'run', side_effect=actions), \
+        with patch.object(app, 'fetch_subscriptions', return_value=videos) as fetch, \
+             patch.object(app.subprocess, 'run', side_effect=actions) as run, \
              patch.object(app, 'prefetch_thumbnails_async'), \
              patch.object(app, 'play_video') as play:
             self.assertEqual(app.run_subscriptions_tui(), 0)
             self.assertEqual([c.args[0] for c in fetch.call_args_list], [30, 60, 60])
-            play.assert_called_once_with('abcdefghijk', mode='audio')
+            play.assert_called_once_with(vid, mode='audio')
+            command = run.call_args_list[0].args[0]
+            self.assertIn('--bind=ctrl-u:print(subscriptions)+accept', command)
+            self.assertIn('--bind=ctrl-r:print(refresh)+accept', command)
+            self.assertTrue(any('Subscriptions (30)' in c for c in command))
+            self.assertIn('__MORE__', run.call_args_list[0].kwargs['input'])
+
+    def test_resume_preserves_subscriptions_source(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        app.save_json_file(app.LAST_LIST_FILE, video)
+        app.save_json_file(app.SUBSCRIPTIONS_FILE, video)
+        app.save_json_file(app.STATE_FILE, {'mode': 'subscriptions', 'limit': 60, 'has_more': True})
+        with patch.object(app.subprocess, 'run', return_value=subprocess.CompletedProcess([], 130, '', '')) as run, \
+             patch.object(app, 'fetch_subscriptions') as fetch, \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui()
+            fetch.assert_not_called()
+            self.assertTrue(any('Subscriptions (1)' in c for c in run.call_args.args[0]))
+            self.assertIn('__MORE__', run.call_args.kwargs['input'])
+
+    def test_failed_refresh_preserves_feed_and_resume_state(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        actions = [self.fzf_action('refresh'), subprocess.CompletedProcess([], 130, '', '')]
+        with patch.object(app, 'fetch_subscriptions', side_effect=[video, app.SubscriptionsError('Session expired')]), \
+             patch.object(app.subprocess, 'run', side_effect=actions) as run, \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui(start_in_subscriptions=True)
+            self.assertIn('Session expired', run.call_args.kwargs['input'])
+            self.assertIn('abcdefghijk', run.call_args.kwargs['input'])
+            self.assertEqual(app.load_json_file(app.STATE_FILE, {})['mode'], 'subscriptions')
+
+    def test_switch_subscriptions_to_history_and_back(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        actions = [self.fzf_action(key) for key in ('history', 'subscriptions')]
+        actions.append(subprocess.CompletedProcess([], 130, '', ''))
+        with patch.object(app, 'fetch_subscriptions', return_value=video) as fetch, \
+             patch.object(app.subprocess, 'run', side_effect=actions), \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui(start_in_subscriptions=True)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(app.load_json_file(app.STATE_FILE, {})['mode'], 'subscriptions')
+
+    def test_subscriptions_filter_uses_loaded_feed(self):
+        video = app._subscription_rows({'entries': [
+            {'id': 'abcdefghijk', 'title': 'Short', 'duration': 60},
+            {'id': '01234567890', 'title': 'Long', 'duration': 3600}]})
+        actions = [self.fzf_action('filter'), subprocess.CompletedProcess([], 130, '', '')]
+        with patch.object(app, 'fetch_subscriptions', return_value=video) as fetch, \
+             patch.object(app.subprocess, 'run', side_effect=actions) as run, \
+             patch.object(app, 'choose_search_filter_tui', return_value='short'), \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui(start_in_subscriptions=True)
+            fetch.assert_called_once()
+            self.assertIn('abcdefghijk', run.call_args.kwargs['input'])
+            self.assertNotIn('01234567890', run.call_args.kwargs['input'])
+            self.assertEqual(app.load_json_file(app.STATE_FILE, {})['filter'], 'short')
+
+    def test_empty_filtered_feed_resumes_without_falling_back_to_history(self):
+        app.save_json_file(app.STATE_FILE, {'mode': 'subscriptions', 'filter': 'short', 'limit': 30, 'has_more': True})
+        app.save_json_file(app.LAST_LIST_FILE, [])
+        app.save_json_file(app.SUBSCRIPTIONS_FILE, [])
+        app.save_json_file(app.HISTORY_FILE, [{'id': 'abcdefghijk', 'title': 'History item'}])
+        with patch.object(app.subprocess, 'run', return_value=subprocess.CompletedProcess([], 130, '', '')) as run, \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui()
+            self.assertTrue(any('Subscriptions (0)' in c for c in run.call_args.args[0]))
+            self.assertNotIn('History item', run.call_args.kwargs['input'])
+
+    def test_search_leaves_subscriptions_mode(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        actions = [self.fzf_action('search', query='new search'), subprocess.CompletedProcess([], 130, '', '')]
+        with patch.object(app, 'fetch_subscriptions', return_value=video), \
+             patch.object(app.subprocess, 'run', side_effect=actions) as run, \
+             patch.object(app, 'search_youtube', return_value=video) as search, \
+             patch.object(app, 'prefetch_thumbnails_async'), \
+             patch.object(app.os, 'system'):
+            app.run_tui(start_in_subscriptions=True)
+            search.assert_called_once_with('new search', max_results=30, search_filter='all')
+            command = run.call_args.args[0]
+            self.assertTrue(any('Search: new search' in c for c in command))
+            self.assertFalse(any('Subscriptions (1)' in c for c in command))
+
+    def test_shared_fzf_options_are_accepted_by_installed_fzf(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        real_run = subprocess.run
+        def validate(args, **kwargs):
+            result = real_run([*args, '--filter=Test'], **kwargs, stderr=subprocess.PIPE)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('abcdefghijk', result.stdout)
+            return subprocess.CompletedProcess([], 130, '', '')
+        with patch.object(app, 'fetch_subscriptions', return_value=video), \
+             patch.object(app.subprocess, 'run', side_effect=validate), \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui(start_in_subscriptions=True)
 
 
 if __name__ == '__main__':

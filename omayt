@@ -70,6 +70,7 @@ VIDEOS_DB_FILE = CACHE_DIR / "videos_db.json"
 LAST_LIST_FILE = CACHE_DIR / "last_list.json"
 STATE_FILE = CACHE_DIR / "state.json"
 CHANNEL_CACHE_FILE = CACHE_DIR / "channel_cache.json"
+SUBSCRIPTIONS_FILE = CACHE_DIR / "subscriptions.json"
 YTDL_WRAPPER_PATH = CACHE_DIR / "omayt-ytdl"
 
 CONFIG_DIR = _resolve_writable_dir(
@@ -4836,6 +4837,8 @@ class OmarchyMainMenu:
             if last_q:
                 short_q = truncate_plain(last_q, 14)
                 resume_badge = f"“{short_q}” • {len(last_list)}"
+            elif state.get("mode") == "subscriptions":
+                resume_badge = f"{tr('Subscriptions', 'Abonnements', 'Inscrições')} • {len(last_list)}"
             else:
                 v_word = tr("video", "vidéo", "vídeo")
                 resume_badge = f"{len(last_list)} {v_word}" + ("s" if len(last_list) != 1 else "")
@@ -6212,7 +6215,7 @@ class OmarchyMainMenu:
             elif action_id == "history":
                 run_tui(start_in_history=True, from_menu=True)
             elif action_id == "subscriptions":
-                run_subscriptions_tui()
+                run_tui(start_in_subscriptions=True, from_menu=True)
             elif action_id == "music_go":
                 q_str, q_flt = payload
                 run_tui(initial_query=str(q_str), initial_filter=str(q_flt), default_mode="audio", from_menu=True)
@@ -6309,72 +6312,8 @@ def fetch_subscriptions(limit: int = SEARCH_PAGE_SIZE) -> list[dict[str, Any]]:
 
 
 def run_subscriptions_tui() -> int:
-    """Browse the authenticated upload feed without changing the search session."""
-    if not shutil.which('fzf'):
-        print('Subscriptions requires fzf.')
-        return 1
-    limit = SEARCH_PAGE_SIZE
-    videos: list[dict[str, Any]] = []
-    refresh = True
-    notice = ''
-    script = shlex.quote(str(Path(__file__).resolve()))
-    while True:
-        if refresh:
-            print(f'Loading subscriptions (up to {limit} videos)...', flush=True)
-            try:
-                loaded = fetch_subscriptions(limit)
-            except SubscriptionsError as exc:
-                print(f'Subscriptions: {exc}')
-                if not videos:
-                    try:
-                        input('Press Enter to return...')
-                    except (EOFError, KeyboardInterrupt):
-                        pass
-                    return 1
-                notice = 'Refresh failed; showing the previously loaded feed.'
-            else:
-                notice = 'No more videos loaded.' if videos and len(loaded) <= len(videos) else ''
-                videos = loaded
-                prefetch_thumbnails_async([v['id'] for v in videos])
-            refresh = False
-        if not videos:
-            print('Your subscriptions feed is empty. Check the selected Chrome profile if you expected videos.')
-            try:
-                input('Press Enter to return...')
-            except (EOFError, KeyboardInterrupt):
-                pass
-            return 0
-        # Reuse the existing thumbnail preview and player, but omit search rows.
-        rows = '\n'.join(format_tui_rows(videos).splitlines()[1:])
-        env = _subproc_env()
-        env['SHELL'] = '/bin/sh'
-        proc = subprocess.run([
-            'fzf', '--ansi', '--layout=reverse', '--height=100%', '--border=rounded',
-            '--border-label= YouTube Subscriptions ', '--delimiter=\t', '--with-nth=2..',
-            '--prompt=Filter subscriptions > ',
-            '--header=Enter:Play | Alt-A:Audio | Alt-D:Download | Alt-L:Copy link | Ctrl-R:Refresh | Alt-M:Load more | Esc:Back' + (f' | {notice}' if notice else ''),
-            '--expect=enter,alt-a,alt-d,alt-l,ctrl-r,alt-m',
-            f'--preview=python3 {script} --internal-preview {{1}}',
-            '--preview-window=right:55%:wrap', THEME.fzf_color_arg(),
-        ], input=rows, capture_output=True, text=True, env=env)
-        if proc.returncode != 0:
-            return 0
-        selected = proc.stdout.splitlines()
-        action = selected[0] if selected else ''
-        if action in ('ctrl-r', 'alt-m'):
-            if action == 'alt-m':
-                limit += SEARCH_PAGE_SIZE
-            refresh = True
-            continue
-        vid = selected[1].split('\t', 1)[0] if len(selected) > 1 else ''
-        if vid not in {v['id'] for v in videos}:
-            continue
-        if action == 'alt-d':
-            download_video(vid)
-        elif action == 'alt-l':
-            copy_link(vid)
-        else:
-            play_video(vid, mode='audio' if action == 'alt-a' else 'window')
+    """CLI compatibility entry point for the shared explorer."""
+    return run_tui(start_in_subscriptions=True)
 
 
 def run_main_menu() -> int:
@@ -6441,6 +6380,7 @@ def run_tui(
     default_mode: str = "window",
     from_menu: bool = False,
     initial_filter: str = "all",
+    start_in_subscriptions: bool = False,
 ) -> int:
     ensure_dirs()
 
@@ -6455,9 +6395,46 @@ def run_tui(
     active_channel_subquery = ""
     search_limit = SEARCH_PAGE_SIZE
     has_more = False
+    in_subscriptions = False
+    subscription_videos: list[dict[str, Any]] = []
+
+    def _save_subscriptions() -> None:
+        save_json_file(SUBSCRIPTIONS_FILE, subscription_videos)
+        save_json_file(LAST_LIST_FILE, videos)
+        save_json_file(STATE_FILE, {
+            "mode": "subscriptions", "query": "", "filter": current_filter,
+            "count": len(videos), "limit": search_limit, "has_more": has_more,
+        })
+
+    def _subscription_header() -> str:
+        label = tr("Subscriptions", "Abonnements", "Inscrições")
+        empty = tr("No matching uploads", "Aucune vidéo correspondante", "Nenhum vídeo correspondente")
+        return f"{label} • {len(videos)}" if videos else f"{label} • {empty}"
+
+    def _load_subscriptions(limit: int) -> bool:
+        nonlocal videos, subscription_videos, in_subscriptions, current_query
+        nonlocal search_limit, has_more, header_note, active_channel_title, active_channel_subquery
+        print(tr("Loading subscriptions...", "Chargement des abonnements...", "Carregando inscrições..."), flush=True)
+        try:
+            loaded = fetch_subscriptions(limit)
+        except SubscriptionsError as exc:
+            # Keep the current source and list available after a failed request.
+            header_note = str(exc)
+            return False
+        subscription_videos = loaded
+        videos = _apply_channel_local_filter(loaded, current_filter)
+        in_subscriptions = True
+        current_query = active_channel_title = active_channel_subquery = ""
+        search_limit = limit
+        has_more = len(loaded) >= limit
+        header_note = _subscription_header()
+        _save_subscriptions()
+        prefetch_thumbnails_async([v["id"] for v in videos])
+        return True
 
     def _run_search_status(q_str: str, flt_code: str, clear_screen: bool = False) -> list[dict[str, Any]]:
-        nonlocal active_channel_title, active_channel_subquery
+        nonlocal active_channel_title, active_channel_subquery, in_subscriptions
+        in_subscriptions = False
         c_acc = THEME.ansi_fg("accent", bold=True)
         rst = THEME.reset
         flt_tag = (
@@ -6498,7 +6475,11 @@ def run_tui(
         active_channel_subquery = (st.get("channel_subquery") or "").strip()
         return vids
 
-    if start_in_history:
+    if start_in_subscriptions:
+        videos = []
+        header_note = ""
+        _load_subscriptions(SEARCH_PAGE_SIZE)
+    elif start_in_history:
         videos = load_json_file(HISTORY_FILE, [])
         save_json_file(LAST_LIST_FILE, videos)
         save_json_file(
@@ -6520,7 +6501,9 @@ def run_tui(
         )
     else:
         videos = load_json_file(LAST_LIST_FILE, [])
-        if not videos:
+        state = load_json_file(STATE_FILE, {})
+        in_subscriptions = state.get("mode") == "subscriptions"
+        if not videos and not in_subscriptions:
             videos = load_json_file(HISTORY_FILE, [])
             header_note = tr("Recent History", "Historique récent", 'Histórico recente') if videos else ""
             if current_filter != "all":
@@ -6529,13 +6512,16 @@ def run_tui(
                 save_json_file(STATE_FILE, st)
         else:
             state = load_json_file(STATE_FILE, {})
+            in_subscriptions = state.get("mode") == "subscriptions"
+            if in_subscriptions:
+                subscription_videos = load_json_file(SUBSCRIPTIONS_FILE, videos)
             current_query = (state.get("query") or "").strip()
             if initial_filter == "all":
                 current_filter = normalize_search_filter(state.get("filter"))
             active_channel_title = (state.get("channel_title") or "").strip()
             active_channel_subquery = (state.get("channel_subquery") or "").strip()
             search_limit = int(state.get("limit") or max(SEARCH_PAGE_SIZE, len(videos)))
-            has_more = bool(current_query and state.get("has_more", True))
+            has_more = bool((current_query or in_subscriptions) and state.get("has_more", True))
             header_note = (
                 format_search_header_note(
                     current_query,
@@ -6549,11 +6535,13 @@ def run_tui(
                 else ""
             )
         prefetch_thumbnails_async([v.get("id", "") for v in videos])
+        if in_subscriptions:
+            header_note = _subscription_header()
 
     next_load_pos: str | None = None
 
     while True:
-        can_load_more = bool(current_query and has_more)
+        can_load_more = bool((current_query or in_subscriptions) and has_more)
         rows_text = format_tui_rows(
             videos,
             header_note,
@@ -6582,10 +6570,15 @@ def run_tui(
             f"{enter_hint} │ Ctrl-S:{tr('Search', 'Chercher', 'Buscar')}{filter_hint}{more_hint} │ "
             f"Alt-A:󰎆 Cava │ Alt-D:{tr('Download', 'Téléch.', 'Baixar')} │ "
             f"Ctrl-B:{tr('Library', 'Biblio.', 'Biblioteca')} │ "
-            f"Ctrl-H:{tr('History', 'Histo.', 'Histórico')}{esc_hint}"
+            f"Ctrl-H:{tr('History', 'Histo.', 'Histórico')} │ "
+            f"Ctrl-U:{tr('Subscriptions', 'Abonnements', 'Inscrições')}"
+            + (f" │ Ctrl-R:{tr('Refresh', 'Actualiser', 'Atualizar')}" if in_subscriptions else "")
+            + esc_hint
         )
 
-        if current_query:
+        if in_subscriptions:
+            label_query = f" • {tr('Subscriptions', 'Abonnements', 'Inscrições')} ({len(videos)})"
+        elif current_query:
             if active_channel_title:
                 label_query = f" • {tr('Channel:', 'Chaîne :', 'Canal:')} {active_channel_title} ({len(videos)})"
             else:
@@ -6625,6 +6618,8 @@ def run_tui(
             "--bind=alt-m:print(more)+accept",
             "--bind=ctrl-e:print(more)+accept",
             "--bind=ctrl-h:print(history)+accept",
+            "--bind=ctrl-u:print(subscriptions)+accept",
+            "--bind=ctrl-r:print(refresh)+accept",
             "--bind=ctrl-b:print(library)+accept",
             "--bind=alt-a:print(alt-a)+accept",
             "--bind=alt-w:print(alt-w)+accept",
@@ -6663,10 +6658,21 @@ def run_tui(
             run_library_tui(from_menu=True)
             continue
 
+        if action == "subscriptions" or (action == "refresh" and in_subscriptions):
+            _load_subscriptions(search_limit if in_subscriptions else SEARCH_PAGE_SIZE)
+            continue
+        if action == "refresh":
+            continue
+
         if action == "filter":
             picked = choose_search_filter_tui(current_filter)
             if picked is not None:
                 current_filter = picked
+                if in_subscriptions:
+                    videos = _apply_channel_local_filter(subscription_videos, current_filter)
+                    header_note = _subscription_header()
+                    _save_subscriptions()
+                    continue
                 st = load_json_file(STATE_FILE, {})
                 st["filter"] = current_filter
                 save_json_file(STATE_FILE, st)
@@ -6689,7 +6695,8 @@ def run_tui(
                     )
             continue
 
-        if action == "history" or (video_id == "__HISTORY__" and not typed_query):
+        if action == "history" or (video_id == "__HISTORY__" and not typed_query and not in_subscriptions):
+            in_subscriptions = False
             videos = load_json_file(HISTORY_FILE, [])
             save_json_file(LAST_LIST_FILE, videos)
             save_json_file(
@@ -6705,6 +6712,11 @@ def run_tui(
             continue
 
         if action == "more" or video_id == "__MORE__":
+            if in_subscriptions:
+                old_count = len(videos)
+                if has_more and _load_subscriptions(search_limit + SEARCH_PAGE_SIZE):
+                    next_load_pos = f"pos({min(old_count + 2, len(videos) + 1)})"
+                continue
             if current_query and has_more:
                 old_count = len(videos)
                 c_acc = THEME.ansi_fg("accent", bold=True)

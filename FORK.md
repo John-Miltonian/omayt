@@ -14,10 +14,15 @@ Run `omayt --subscriptions`, or press **8** in the main menu.
 This lists recent uploads from subscribed channels, rather than a list of channels.
 
 - Enter plays video; Alt-A plays audio; Alt-D downloads; Alt-L copies the link.
-- Type to filter the currently loaded videos.
-- Ctrl-R refreshes; Alt-M loads 30 more uploads; Esc returns.
+- Use Ctrl-F, then type to filter the currently loaded videos.
+- Ctrl-S searches YouTube; Ctrl-H switches to watch history.
+- Ctrl-U opens subscriptions from the shared explorer.
+- Ctrl-R refreshes subscriptions; Alt-M loads 30 more uploads; Esc returns.
+- Alt-F applies the existing filters to loaded uploads; Ctrl-F toggles text filtering.
 - Refresh/load more refetches the feed with a larger limit; feed order follows YouTube.
-- This feed does not replace the existing search/resume session.
+- Subscriptions uses the same explorer as search and history, including previews, players,
+  download/clipboard actions, and Resume Last Session. Switching sources updates the
+  current session; your search history and watch history are retained.
 
 Chrome uses GNOME Keyring on this laptop. Install `python-secretstorage` through
 pacman and unlock the desktop keyring. The fork explicitly selects gnomekeyring

@@ -87,6 +87,41 @@ class SubscriptionsTests(unittest.TestCase):
             self.assertEqual(app.main(['--subscriptions']), 0)
             run.assert_called_once()
 
+    def test_for_you_menu_cli_and_authenticated_endpoint(self):
+        with patch.object(app, '_list_downloaded_files', return_value=[]):
+            items = app.OmarchyMainMenu()._build_menu_items()
+        self.assertTrue(any(i.get('id') == 'for_you' and i.get('key') == '9' for i in items))
+        with patch.object(app, 'run_tui', return_value=0) as run:
+            app.main(['--for-you'])
+            run.assert_called_once_with(start_in_for_you=True)
+        response = subprocess.CompletedProcess([], 0, '{"entries": [{"id":"abcdefghijk"}]}', '')
+        with patch.object(app.subprocess, 'run', return_value=response) as run:
+            self.assertEqual(len(app.fetch_for_you(60)), 1)
+            args = run.call_args.args[0]
+            self.assertEqual(args[-1], 'https://www.youtube.com/')
+            self.assertIn('--cookies-from-browser', args)
+            self.assertEqual(args[args.index('--playlist-end') + 1], '60')
+
+    def test_switch_between_account_feeds_and_resume_for_you(self):
+        video = app._subscription_rows({'entries': [{'id': 'abcdefghijk', 'title': 'Test'}]})
+        actions = [self.fzf_action(key) for key in ('subscriptions', 'for_you', 'refresh')]
+        actions.append(subprocess.CompletedProcess([], 130, '', ''))
+        with patch.object(app, 'fetch_for_you', return_value=video) as home, \
+             patch.object(app, 'fetch_subscriptions', return_value=video) as subs, \
+             patch.object(app.subprocess, 'run', side_effect=actions) as run, \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui(start_in_for_you=True)
+            self.assertEqual(home.call_count, 3)
+            subs.assert_called_once_with(30)
+            self.assertEqual(app.load_json_file(app.STATE_FILE, {})['mode'], 'for_you')
+            self.assertIn('--bind=ctrl-y:print(for_you)+accept', run.call_args.args[0])
+        with patch.object(app.subprocess, 'run', return_value=subprocess.CompletedProcess([], 130, '', '')) as run, \
+             patch.object(app, 'fetch_for_you') as home, \
+             patch.object(app, 'prefetch_thumbnails_async'):
+            app.run_tui()
+            home.assert_not_called()
+            self.assertTrue(any('For You (1)' in arg for arg in run.call_args.args[0]))
+
     def test_browser_refresh_load_more_and_playback(self):
         videos = app._subscription_rows({'entries': [
             {'id': f'{i:011d}', 'title': f'Test {i}'} for i in range(30)]})

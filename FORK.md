@@ -8,6 +8,16 @@ Current changes:
 - yt-dlp uses Chrome browser cookies for searches, playback and downloads.
 - Set `OMAYT_BROWSER=none` to disable browser cookies.
 
+## For You
+
+Run `omayt --for-you`, press **9** in the main menu, or **Ctrl-Y** in the explorer.
+This loads personalized video recommendations from the signed-in YouTube Home
+feed using yt-dlp's recommended-feed extractor. It shares the subscriptions
+controls below, including Ctrl-R, Alt-M, filters and Resume Last Session.
+YouTube controls the ordering; refetching may reorder recommendations. The TUI
+shows extracted videos rather than all of the browser's shelves and other cards.
+A live authenticated check retrieved five recommendations successfully.
+
 ## Subscriptions
 
 Run `omayt --subscriptions`, or press **8** in the main menu.
